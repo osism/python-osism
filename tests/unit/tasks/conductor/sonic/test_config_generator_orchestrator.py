@@ -464,6 +464,78 @@ def test_generate_sonic_config_no_oob_ip_leaves_mgmt_empty_and_passes_none(
     assert snmp_oob is None
 
 
+def test_generate_sonic_config_mgmt_gateway_override_replaces_metalbox_nexthop(
+    mocker, patch_orchestrator_helpers, make_orchestrator_device
+):
+    patch_base_config(mocker)
+    patch_orchestrator_helpers.get_device_oob_ip.return_value = ("10.42.0.5", 24)
+    patch_orchestrator_helpers._get_metalbox_ip_for_device.return_value = "10.42.0.1"
+    device = make_orchestrator_device()
+    device.config_context = {"_segment_mgmt_gateway_ipv4": "10.42.0.254"}
+
+    config = generate_sonic_config(device, "HWSKU")
+
+    assert config["STATIC_ROUTE"] == {"mgmt|0.0.0.0/0": {"nexthop": "10.42.0.254"}}
+    patch_orchestrator_helpers._get_metalbox_ip_for_device.assert_not_called()
+
+
+def test_generate_sonic_config_mgmt_gateway_override_used_without_metalbox(
+    mocker, patch_orchestrator_helpers, make_orchestrator_device
+):
+    patch_base_config(mocker)
+    patch_orchestrator_helpers.get_device_oob_ip.return_value = ("10.42.0.5", 24)
+    patch_orchestrator_helpers._get_metalbox_ip_for_device.return_value = None
+    device = make_orchestrator_device()
+    device.config_context = {"_segment_mgmt_gateway_ipv4": "10.42.0.254"}
+
+    config = generate_sonic_config(device, "HWSKU")
+
+    assert config["STATIC_ROUTE"]["mgmt|0.0.0.0/0"] == {"nexthop": "10.42.0.254"}
+
+
+def test_generate_sonic_config_invalid_mgmt_gateway_override_falls_back_to_metalbox(
+    mocker, patch_orchestrator_helpers, make_orchestrator_device
+):
+    patch_base_config(mocker)
+    patch_orchestrator_helpers.get_device_oob_ip.return_value = ("10.42.0.5", 24)
+    patch_orchestrator_helpers._get_metalbox_ip_for_device.return_value = "10.42.0.1"
+    device = make_orchestrator_device()
+    device.config_context = {"_segment_mgmt_gateway_ipv4": "not-an-ip"}
+
+    config = generate_sonic_config(device, "HWSKU")
+
+    assert config["STATIC_ROUTE"]["mgmt|0.0.0.0/0"] == {"nexthop": "10.42.0.1"}
+
+
+def test_generate_sonic_config_no_gateway_and_no_metalbox_keeps_none_nexthop(
+    mocker, patch_orchestrator_helpers, make_orchestrator_device
+):
+    """Without an override and without a MetalBox IP the route keeps its
+    ``None`` next hop, so devices without the key see no config diff."""
+    patch_base_config(mocker)
+    patch_orchestrator_helpers.get_device_oob_ip.return_value = ("10.42.0.5", 24)
+    patch_orchestrator_helpers._get_metalbox_ip_for_device.return_value = None
+    device = make_orchestrator_device()
+
+    config = generate_sonic_config(device, "HWSKU")
+
+    assert config["STATIC_ROUTE"]["mgmt|0.0.0.0/0"] == {"nexthop": None}
+
+
+def test_generate_sonic_config_mgmt_gateway_override_ignored_without_oob_ip(
+    mocker, patch_orchestrator_helpers, make_orchestrator_device
+):
+    patch_base_config(mocker)
+    patch_orchestrator_helpers.get_device_oob_ip.return_value = None
+    device = make_orchestrator_device()
+    device.config_context = {"_segment_mgmt_gateway_ipv4": "10.42.0.254"}
+
+    config = generate_sonic_config(device, "HWSKU")
+
+    assert "mgmt|0.0.0.0/0" not in config["STATIC_ROUTE"]
+    assert config["MGMT_INTERFACE"] == {}
+
+
 def test_generate_sonic_config_oob_ip_wires_ctrlplane_acls(
     mocker, patch_orchestrator_helpers, make_orchestrator_device
 ):

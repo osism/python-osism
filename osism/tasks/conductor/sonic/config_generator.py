@@ -62,6 +62,10 @@ VXLAN_VTEP_NAME = "vtepServ"
 # GNMI_ONLY control-plane ACL rule when TELEMETRY|gnmi does not set a port.
 DEFAULT_GNMI_PORT = "8080"
 
+# Config context key naming the next hop of the mgmt VRF default route. Read
+# from the device's rendered config context.
+MGMT_GATEWAY_CONTEXT_KEY = "_segment_mgmt_gateway_ipv4"
+
 # Top-level scaffold keys that the orchestrator and downstream helpers index
 # into directly. Kept as a single source of truth so that the production code
 # and the test helpers cannot drift apart when keys are added or removed.
@@ -546,8 +550,10 @@ def generate_sonic_config(device, hwsku, device_as_mapping=None, config_version=
         oob_ip, prefix_len = oob_ip_result
         config["MGMT_INTERFACE"]["eth0"] = {"admin_status": "up"}
         config["MGMT_INTERFACE"][f"eth0|{oob_ip}/{prefix_len}"] = {}
-        metalbox_ip = _get_metalbox_ip_for_device(device)
-        config["STATIC_ROUTE"]["mgmt|0.0.0.0/0"] = {"nexthop": metalbox_ip}
+        gateway = _get_mgmt_gateway_override(device, oob_ip, prefix_len)
+        if gateway is None:
+            gateway = _get_metalbox_ip_for_device(device)
+        config["STATIC_ROUTE"]["mgmt|0.0.0.0/0"] = {"nexthop": gateway}
         # Restrict control-plane services (SSH, SNMP, gNMI) to the OOB network
         _add_ctrlplane_acls(config, oob_ip, prefix_len)
     else:
@@ -1920,6 +1926,103 @@ def _get_metalbox_ip_for_device(device):
         # Cache None result to avoid repeated lookups
         _metalbox_ip_cache[device.id] = None
         return None
+
+
+def _get_impossible_next_hop_reason(address, oob_ip, network) -> Optional[str]:
+    """Return why an IPv4 address can never be the mgmt next hop.
+
+    Link-local addresses are not rejected: they are valid gateways in a
+    link-local OOB network.
+
+    Args:
+        address: IPv4Address to check
+        oob_ip: OOB IP address of the device
+        network: OOB network of the device
+
+    Returns:
+        str: Reason for the log message, or None if the address is possible
+    """
+    if address == ipaddress.ip_address(oob_ip):
+        return "the OOB IP of the switch itself"
+    if address.is_unspecified:
+        return "the unspecified address"
+    if address.is_loopback:
+        return "a loopback address"
+    if address.is_multicast:
+        return "a multicast address"
+    if address == ipaddress.IPv4Address("255.255.255.255"):
+        return "the limited broadcast address"
+    # A /31 has no network and broadcast address, both are usable peers
+    if network.prefixlen < 31:
+        if address == network.network_address:
+            return f"the network address of the OOB network {network}"
+        if address == network.broadcast_address:
+            return f"the broadcast address of the OOB network {network}"
+    return None
+
+
+def _get_mgmt_gateway_override(device, oob_ip, prefix_len) -> Optional[str]:
+    """Return the mgmt default gateway set in the device's config context.
+
+    The value of MGMT_GATEWAY_CONTEXT_KEY is an IPv4 address; a prefix length
+    is accepted and dropped. An unusable value, including an address that can
+    never be a next hop, is ignored with a warning rather than failing the
+    whole config generation. Any other address outside the OOB network is used
+    as given, with a warning.
+
+    Args:
+        device: SONiC device object
+        oob_ip: OOB IP address of the device
+        prefix_len: Prefix length of the OOB network
+
+    Returns:
+        str: IPv4 address without prefix length, or None if the Metalbox IP
+             applies
+    """
+    context = getattr(device, "config_context", None)
+    if not isinstance(context, dict):
+        return None
+
+    raw = context.get(MGMT_GATEWAY_CONTEXT_KEY)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+
+    interface = None
+    # Parse strings only: ip_interface() also accepts integers (42 -> 0.0.0.42)
+    if isinstance(raw, str):
+        try:
+            interface = ipaddress.ip_interface(raw.strip())
+        except ValueError:
+            pass
+
+    if interface is None or interface.version != 4:
+        logger.warning(
+            f"Ignoring {MGMT_GATEWAY_CONTEXT_KEY} value {raw!r} for device {device.name}: "
+            f"not an IPv4 address; using the MetalBox IP as mgmt gateway"
+        )
+        return None
+
+    network = ipaddress.ip_network(f"{oob_ip}/{prefix_len}", strict=False)
+    reason = _get_impossible_next_hop_reason(interface.ip, oob_ip, network)
+    if reason is not None:
+        logger.warning(
+            f"Ignoring {MGMT_GATEWAY_CONTEXT_KEY} value {raw!r} for device {device.name}: "
+            f"{reason}; using the MetalBox IP as mgmt gateway"
+        )
+        return None
+
+    gateway = str(interface.ip)
+    if interface.ip not in network:
+        logger.warning(
+            f"{MGMT_GATEWAY_CONTEXT_KEY} {gateway} for device {device.name} is outside "
+            f"the OOB network {network}; the mgmt default route may be unreachable"
+        )
+
+    logger.info(
+        f"Using {MGMT_GATEWAY_CONTEXT_KEY} {gateway} as mgmt default gateway "
+        f"for SONiC device {device.name}"
+    )
+    return gateway
 
 
 def _add_ntp_configuration(config, device):
