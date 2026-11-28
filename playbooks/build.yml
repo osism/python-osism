@@ -91,16 +91,24 @@
 
           revision=$(git rev-parse --short HEAD)
 
-          # Report conflicts between the requirements of the installed
-          # packages. The packages are installed by separate resolver runs,
-          # so nothing else checks them together. Report only: conflicts
-          # (exit code 1) do not fail the build, but a check that could not
-          # run (any other non-zero exit code) does.
+          # Check the requirements of the installed packages against each
+          # other. The bundled tools pin exact versions that python-osism's
+          # pins override (see the Containerfile), so conflicts in general
+          # (exit code 1) are only reported. A check that could not run (any
+          # other non-zero exit code) fails the build, and so does a
+          # conflict with a requirement of python-osism itself: its pins are
+          # meant to decide the versions in the image.
+          check=$(mktemp)
           rc=0
-          docker run --rm "$revision" uv pip check --system || rc=$?
+          docker run --rm "$revision" uv pip check --system > "$check" 2>&1 || rc=$?
+          cat "$check"
           if (( rc > 1 )); then
               echo "uv pip check could not run (exit code $rc)" >&2
               exit "$rc"
+          fi
+          if grep -q '^The package `osism` requires' "$check"; then
+              echo "The image violates python-osism's own requirements" >&2
+              exit 1
           fi
 
           # Smoke-test the commands bundled in the image
