@@ -10,6 +10,8 @@
 - [SONiC ConfigDB validation](docs/sonic-config-validation.md) — how
   `osism sonic validate` is built, what it does not check, and the caveat that
   the vendored YANG models are a different SONiC flavour to the devices.
+- [SONiC management gateway](docs/sonic-mgmt-gateway.md) — how to set the
+  gateway of the management network in NetBox, and what is used without it.
 
 ## Running unit tests
 
