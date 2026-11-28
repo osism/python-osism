@@ -683,3 +683,17 @@ def test_sonic_base_config_path_override(reload_settings, monkeypatch):
     reload_settings()
 
     assert settings_module.SONIC_BASE_CONFIG_PATH == "/repo/files/sonic/config_db.json"
+
+
+def test_sonic_bgp_max_paths_default(reload_settings, monkeypatch):
+    monkeypatch.delenv("SONIC_BGP_MAX_PATHS", raising=False)
+    reload_settings()
+
+    assert settings_module.SONIC_BGP_MAX_PATHS == "2"
+
+
+def test_sonic_bgp_max_paths_override(reload_settings, monkeypatch):
+    monkeypatch.setenv("SONIC_BGP_MAX_PATHS", "8")
+    reload_settings()
+
+    assert settings_module.SONIC_BGP_MAX_PATHS == "8"
