@@ -41,6 +41,16 @@ pytestmark = pytest.mark.usefixtures("reset_config_generator_caches")
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def conductor_bgp_max_paths_at_default(mocker):
+    """Pin SONIC_BGP_MAX_PATHS, which the default-VRF assertions depend on.
+
+    The setting is read from the environment at import, so a value exported
+    in the caller's shell would otherwise change the generated limits.
+    """
+    mocker.patch.object(config_generator.settings, "SONIC_BGP_MAX_PATHS", "2")
+
+
 @pytest.fixture
 def patch_orchestrator_helpers(mocker):
     """Patch every helper the orchestrator delegates to.
@@ -736,7 +746,12 @@ def test_generate_sonic_config_default_vrf_entries_match_policy_constants(
 
     assert config["VRF"]["default"] == DEFAULT_VRF_VRF
     for af_name, af_attributes in DEFAULT_VRF_BGP_GLOBALS_AF.items():
-        assert config["BGP_GLOBALS_AF"][f"default|{af_name}"] == af_attributes
+        expected = dict(af_attributes)
+        # Named literally instead of through DEFAULT_VRF_MULTIPATH_AFS, so the
+        # limits leaking into another address family fail here.
+        if af_name in ("ipv4_unicast", "ipv6_unicast"):
+            expected.update(max_ebgp_paths="2", max_ibgp_paths="2")
+        assert config["BGP_GLOBALS_AF"][f"default|{af_name}"] == expected
     for advertise_key in DEFAULT_VRF_BGP_GLOBALS_ROUTE_ADVERTISE:
         assert config["BGP_GLOBALS_ROUTE_ADVERTISE"][f"default|{advertise_key}"] == {}
     for redistribute_key in DEFAULT_VRF_ROUTE_REDISTRIBUTE:
@@ -992,9 +1007,11 @@ def test_clear_all_caches_clears_everything_and_port_config(mocker):
     )
     config_generator._metalbox_ip_cache = {1: "10.0.0.1"}
     config_generator._metalbox_devices_cache = {1: {}}
+    config_generator._get_conductor_bgp_max_paths()
 
     clear_all_caches()
 
     assert config_generator._metalbox_ip_cache == {}
     assert config_generator._metalbox_devices_cache is None
+    assert config_generator._get_conductor_bgp_max_paths.cache_info().currsize == 0
     cpc.assert_called_once_with()
