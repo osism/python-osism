@@ -15,7 +15,7 @@ flower==2.2.0
 hiredis==3.5.0
 jc==1.26.2
 keystoneauth1==5.19.0
-kombu==5.7.0
+kombu[redis]==5.7.0
 kubernetes==37.0.3
 loguru==0.8.0
 nbcli==0.10.0.dev2
