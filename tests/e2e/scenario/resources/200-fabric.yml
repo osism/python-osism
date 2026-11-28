@@ -120,6 +120,11 @@
       sonic_parameters:
         hwsku: Accton-AS7726-32X
         version: 4.5.0
+        # This device proves the per-device multipath override: max_ebgp_paths
+        # wins over the segment's _segment_bgp_max_ebgp_paths (4) and
+        # max_ibgp_paths over the conductor-wide SONIC_BGP_MAX_PATHS (2).
+        max_ebgp_paths: 8
+        max_ibgp_paths: 4
 
 - device_interface:
     device: e2e-leaf-2

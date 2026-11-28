@@ -62,13 +62,13 @@
     },
     "default|ipv4_unicast": {
       "ibgp_equal_cluster_length": "false",
-      "max_ebgp_paths": "2",
+      "max_ebgp_paths": "4",
       "max_ibgp_paths": "2",
       "route_flap_dampen": "false"
     },
     "default|ipv6_unicast": {
       "ibgp_equal_cluster_length": "false",
-      "max_ebgp_paths": "2",
+      "max_ebgp_paths": "4",
       "max_ibgp_paths": "2"
     },
     "default|l2vpn_evpn": {
