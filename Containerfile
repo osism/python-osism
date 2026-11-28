@@ -52,17 +52,31 @@ apk add --no-cache \
   skopeo \
   tini
 
-# install python packages
-uv pip install --no-cache --system -r /src/requirements.txt
-uv pip install --no-cache --system -r /src/requirements.openstackclient.txt
-uv pip install --no-cache --system -r /src/requirements.ansible.txt
-uv pip install --no-cache --system -r /src/requirements.openstack-image-manager.txt
-uv pip install --no-cache --system -r /src/requirements.openstack-flavor-manager.txt
-uv pip install --no-cache --system -r /src/requirements.netbox-manager.txt
-uv pip install --no-cache --system -r /src/requirements.sonic.txt
+# fetch openstack-project-manager and openstack-simple-stress, whose
+# requirements are installed together with everything else below
+git clone --depth 1 https://github.com/osism/openstack-project-manager.git /openstack-project-manager
+rm -rf /openstack-project-manager/.git
+git clone --depth 1 https://github.com/osism/openstack-simple-stress.git /openstack-simple-stress
+rm -rf /openstack-simple-stress/.git
 
-# install python-osism
-uv pip install --no-cache --system /src
+# install python-osism and all python packages in a single resolution;
+# the pins in python-osism's own requirement files override the pins of
+# the bundled tools
+uv pip install --no-cache --system \
+  --overrides /src/requirements.txt \
+  --overrides /src/requirements.openstackclient.txt \
+  --overrides /src/requirements.ansible.txt \
+  --overrides /src/requirements.overrides.txt \
+  -r /src/requirements.txt \
+  -r /src/requirements.openstackclient.txt \
+  -r /src/requirements.ansible.txt \
+  -r /src/requirements.openstack-image-manager.txt \
+  -r /src/requirements.openstack-flavor-manager.txt \
+  -r /src/requirements.netbox-manager.txt \
+  -r /src/requirements.sonic.txt \
+  -r /openstack-project-manager/requirements.txt \
+  -r /openstack-simple-stress/requirements.txt \
+  /src
 
 # install ansible collections
 mkdir -p /ansible/logs
@@ -76,16 +90,6 @@ mkdir -p /etc/images
 ln -s /opt/configuration/environments/openstack /etc/openstack
 cp /openstack-image-manager/etc/images/* /etc/images
 rm -rf /openstack-image-manager
-
-# install openstack-project-manager
-git clone --depth 1 https://github.com/osism/openstack-project-manager.git /openstack-project-manager
-uv pip install --no-cache --system -r /openstack-project-manager/requirements.txt
-rm -rf /openstack-project-manager/.git
-
-# install openstack-simple-stress
-git clone --depth 1 https://github.com/osism/openstack-simple-stress.git /openstack-simple-stress
-uv pip install --no-cache --system -r /openstack-simple-stress/requirements.txt
-rm -rf /openstack-simple-stress/.git
 
 # install openstack-resource-manager
 git clone --depth 1 https://github.com/osism/openstack-resource-manager.git /openstack-resource-manager
