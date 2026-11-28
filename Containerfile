@@ -85,7 +85,7 @@ rm -rf /openstack-project-manager/.git
 # install openstack-simple-stress
 git clone --depth 1 https://github.com/osism/openstack-simple-stress.git /openstack-simple-stress
 uv pip install --no-cache --system -r /openstack-simple-stress/requirements.txt
-rm -rf /osism/openstack-simple-stress/.git
+rm -rf /openstack-simple-stress/.git
 
 # install openstack-resource-manager
 git clone --depth 1 https://github.com/osism/openstack-resource-manager.git /openstack-resource-manager
