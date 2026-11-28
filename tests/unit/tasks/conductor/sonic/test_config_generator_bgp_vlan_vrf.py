@@ -920,6 +920,18 @@ class TestAddVrfConfiguration:
         )
         assert "vrfStorage|connected|bgp|ipv4" in vrf_config["ROUTE_REDISTRIBUTE"]
 
+    def test_vrf_ipv4_unicast_limits_ignore_conductor_setting(self, vrf_config, mocker):
+        """The conductor-wide multipath limit applies to the default VRF only."""
+        mocker.patch.object(config_generator.settings, "SONIC_BGP_MAX_PATHS", "8")
+        _add_vrf_configuration(
+            vrf_config,
+            {"vrfs": {"vrfStorage": {"vni": 2001}}, "interface_vrf_mapping": {}},
+            {},
+        )
+        ipv4 = vrf_config["BGP_GLOBALS_AF"]["vrfStorage|ipv4_unicast"]
+        assert ipv4["max_ebgp_paths"] == "2"
+        assert ipv4["max_ibgp_paths"] == "1"
+
     def test_route_redistribute_created_when_absent(self, vrf_config):
         del vrf_config["ROUTE_REDISTRIBUTE"]
         _add_vrf_configuration(

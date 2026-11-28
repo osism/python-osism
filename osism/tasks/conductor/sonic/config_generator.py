@@ -3,6 +3,7 @@
 """Configuration generation logic for SONiC."""
 
 import copy
+import functools
 import ipaddress
 import json
 import os
@@ -212,16 +213,12 @@ DEFAULT_VRF_BGP_GLOBALS_AF = MappingProxyType(
         "ipv4_unicast": MappingProxyType(
             {
                 "ibgp_equal_cluster_length": "false",
-                "max_ebgp_paths": "2",
-                "max_ibgp_paths": "2",
                 "route_flap_dampen": "false",
             }
         ),
         "ipv6_unicast": MappingProxyType(
             {
                 "ibgp_equal_cluster_length": "false",
-                "max_ebgp_paths": "2",
-                "max_ibgp_paths": "2",
             }
         ),
         "l2vpn_evpn": MappingProxyType(
@@ -233,6 +230,21 @@ DEFAULT_VRF_BGP_GLOBALS_AF = MappingProxyType(
         ),
     }
 )
+
+# Multipath limits of the default VRF. Resolved per device by
+# _get_bgp_max_paths; the range is the one sonic-bgp-global.yang gives both
+# fields.
+BGP_MAX_PATHS_FIELDS = ("max_ebgp_paths", "max_ibgp_paths")
+DEFAULT_BGP_MAX_PATHS = 2
+BGP_MAX_PATHS_MIN = 1
+BGP_MAX_PATHS_MAX = 256
+# A limit given as a string. Only the captured digits are converted, so the
+# length of the input never reaches int(): the conversion raises ValueError
+# beyond 4300 digits, and leading zeros count towards that limit.
+BGP_MAX_PATHS_PATTERN = re.compile(r"0*([0-9]{1,3})")
+
+# Address families of the default VRF that take the multipath limits.
+DEFAULT_VRF_MULTIPATH_AFS = ("ipv4_unicast", "ipv6_unicast")
 
 # Route advertisements of the default VRF, keyed by the part of the
 # BGP_GLOBALS_ROUTE_ADVERTISE key that follows "default|". Advertising the
@@ -1975,6 +1987,7 @@ def clear_all_caches():
     clear_metalbox_ip_cache()
     clear_metalbox_devices_cache()
     clear_port_config_cache()
+    _get_conductor_bgp_max_paths.cache_clear()
     logger.debug("Cleared all config_generator caches")
 
 
@@ -2215,6 +2228,85 @@ def _get_vrf_info(device):
     return vrf_info
 
 
+def _parse_bgp_max_paths(value):
+    """Return value as an int when it is a valid multipath limit, else None."""
+    # bool is a subclass of int, so it has to be rejected first.
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        limit = value
+    elif isinstance(value, str):
+        match = BGP_MAX_PATHS_PATTERN.fullmatch(value.strip())
+        if match is None:
+            return None
+        limit = int(match.group(1))
+    else:
+        return None
+    if BGP_MAX_PATHS_MIN <= limit <= BGP_MAX_PATHS_MAX:
+        return limit
+    return None
+
+
+@functools.cache
+def _get_conductor_bgp_max_paths():
+    """Return the limit SONIC_BGP_MAX_PATHS sets, or None when it is invalid.
+
+    The setting is the same for every device and field, so it is validated
+    once and an invalid value is reported once, without a device name.
+    clear_all_caches resets the result, which makes that once per sync run.
+    """
+    value = settings.SONIC_BGP_MAX_PATHS
+    limit = _parse_bgp_max_paths(value)
+    if limit is None:
+        logger.warning(
+            f"Ignoring invalid SONIC_BGP_MAX_PATHS value {value!r}: "
+            f"expected an integer from {BGP_MAX_PATHS_MIN} to {BGP_MAX_PATHS_MAX}, "
+            f"using {DEFAULT_BGP_MAX_PATHS} instead"
+        )
+    return limit
+
+
+def _get_bgp_max_paths(device, field):
+    """Return the default-VRF limit for field as a string.
+
+    field is one of BGP_MAX_PATHS_FIELDS.
+    """
+    custom_fields = getattr(device, "custom_fields", None)
+    sonic_parameters = (
+        custom_fields.get("sonic_parameters")
+        if isinstance(custom_fields, dict)
+        else None
+    )
+    if not isinstance(sonic_parameters, dict):
+        sonic_parameters = {}
+    config_context = getattr(device, "config_context", None)
+    if not isinstance(config_context, dict):
+        config_context = {}
+    segment_key = f"_segment_bgp_{field}"
+
+    netbox_sources = (
+        (f"sonic_parameters.{field}", sonic_parameters.get(field)),
+        (segment_key, config_context.get(segment_key)),
+    )
+    for label, value in netbox_sources:
+        if value is None:
+            continue
+        limit = _parse_bgp_max_paths(value)
+        if limit is None:
+            logger.warning(
+                f"Ignoring invalid {label} value {value!r} for device {device.name}: "
+                f"expected an integer from {BGP_MAX_PATHS_MIN} to {BGP_MAX_PATHS_MAX}"
+            )
+            continue
+        logger.debug(f"Using {field}={limit} from {label} for device {device.name}")
+        return str(limit)
+
+    limit = _get_conductor_bgp_max_paths()
+    if limit is None:
+        limit = DEFAULT_BGP_MAX_PATHS
+    return str(limit)
+
+
 def _add_default_vrf_configuration(config, device, device_as_mapping=None):
     """Add the configuration of the default VRF to config.
 
@@ -2230,6 +2322,14 @@ def _add_default_vrf_configuration(config, device, device_as_mapping=None):
     generate_sonic_config); the tables themselves are merged per key, as
     _add_vrf_configuration adds its per-VRF entries to them afterwards.
 
+    max_ebgp_paths and max_ibgp_paths of the IPv4 and IPv6 unicast address
+    families are resolved per device and per field, first valid value wins:
+    sonic_parameters.max_ebgp_paths / max_ibgp_paths in the device's custom
+    fields, then _segment_bgp_max_ebgp_paths / _segment_bgp_max_ibgp_paths in
+    its config context, then the conductor-wide SONIC_BGP_MAX_PATHS, then
+    DEFAULT_BGP_MAX_PATHS. An invalid value is skipped with a warning: per
+    device for the NetBox sources, once per sync run for SONIC_BGP_MAX_PATHS.
+
     Args:
         config: Configuration dictionary to update
         device: NetBox device object
@@ -2238,8 +2338,14 @@ def _add_default_vrf_configuration(config, device, device_as_mapping=None):
     """
     config["VRF"]["default"] = dict(DEFAULT_VRF_VRF)
     config["BGP_GLOBALS"]["default"] = dict(DEFAULT_VRF_BGP_GLOBALS)
+    max_paths = {
+        field: _get_bgp_max_paths(device, field) for field in BGP_MAX_PATHS_FIELDS
+    }
     for af_name, af_attributes in DEFAULT_VRF_BGP_GLOBALS_AF.items():
-        config["BGP_GLOBALS_AF"][f"default|{af_name}"] = dict(af_attributes)
+        af_config = dict(af_attributes)
+        if af_name in DEFAULT_VRF_MULTIPATH_AFS:
+            af_config.update(max_paths)
+        config["BGP_GLOBALS_AF"][f"default|{af_name}"] = af_config
     for advertise_key in DEFAULT_VRF_BGP_GLOBALS_ROUTE_ADVERTISE:
         config["BGP_GLOBALS_ROUTE_ADVERTISE"][f"default|{advertise_key}"] = {}
     # ROUTE_REDISTRIBUTE is not part of the scaffold, so it may be missing here.
