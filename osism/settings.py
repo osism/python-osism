@@ -82,6 +82,16 @@ SONIC_BASE_CONFIG_PATH = os.getenv(
     "SONIC_BASE_CONFIG_PATH", "/etc/sonic/config_db.json"
 )
 
+# Conductor-wide default for max_ebgp_paths and max_ibgp_paths in the IPv4 and
+# IPv6 unicast address families of the default VRF. A per-device
+# sonic_parameters.max_ebgp_paths / max_ibgp_paths and a segment-wide
+# _segment_bgp_max_ebgp_paths / _segment_bgp_max_ibgp_paths in NetBox take
+# precedence. Kept as a string and validated by the SONiC config generator
+# (1 to 256), so a bad value degrades to the built-in 2 with one warning per
+# sync run instead of failing the import of this module for every osism
+# process.
+SONIC_BGP_MAX_PATHS = os.getenv("SONIC_BGP_MAX_PATHS", "2")
+
 # SONiC export configuration
 SONIC_EXPORT_DIR = os.getenv("SONIC_EXPORT_DIR", "/etc/sonic/export")
 SONIC_EXPORT_PREFIX = os.getenv("SONIC_EXPORT_PREFIX", "osism_")
