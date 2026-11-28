@@ -205,6 +205,10 @@ export SONIC_EXPORT_DIR="${EXPORT_DIR}"
 export SONIC_EXPORT_IDENTIFIER="hostname"
 export SONIC_PORT_CONFIG_PATH="${REPO_ROOT}/files/sonic/port_config"
 export SONIC_BASE_CONFIG_PATH="${REPO_ROOT}/files/sonic/config_db.json"
+# The goldens carry the default of SONIC_BGP_MAX_PATHS for every limit NetBox
+# does not override. A value inherited from the caller's shell would fail the
+# comparison, and --regenerate would write it into the committed goldens.
+unset SONIC_BGP_MAX_PATHS
 
 echo ">>> Generating SONiC configurations (tests/e2e/generate.py)"
 if [[ "${REGENERATE}" == "1" ]]; then

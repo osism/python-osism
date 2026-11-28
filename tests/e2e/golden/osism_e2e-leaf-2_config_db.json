@@ -76,14 +76,14 @@
   "BGP_GLOBALS_AF": {
     "default|ipv4_unicast": {
       "ibgp_equal_cluster_length": "false",
-      "max_ebgp_paths": "2",
-      "max_ibgp_paths": "2",
+      "max_ebgp_paths": "8",
+      "max_ibgp_paths": "4",
       "route_flap_dampen": "false"
     },
     "default|ipv6_unicast": {
       "ibgp_equal_cluster_length": "false",
-      "max_ebgp_paths": "2",
-      "max_ibgp_paths": "2"
+      "max_ebgp_paths": "8",
+      "max_ibgp_paths": "4"
     },
     "default|l2vpn_evpn": {
       "advertise-all-vni": "true",

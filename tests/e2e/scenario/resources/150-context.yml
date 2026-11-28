@@ -10,6 +10,11 @@
 # scenario, so get_vault() is never called and the SNMP auth/priv passwords
 # fall back to the literals OBFUSCATEDAUTHSECRET / OBFUSCATEDPRIVSECRET --
 # that is the evidence the no-vault path was exercised.
+#
+# _segment_bgp_max_ebgp_paths raises max_ebgp_paths of the default VRF to 4
+# for every fixture device. _segment_bgp_max_ibgp_paths is deliberately left
+# unset, so max_ibgp_paths shows the conductor-wide SONIC_BGP_MAX_PATHS, which
+# sonic_golden_test.sh leaves at its default of 2.
 
 - config_context:
     name: e2e-segment
@@ -26,3 +31,4 @@
         - 172.16.10.254
       _segment_snmp_server_location: E2E Lab
       _segment_snmp_server_contact: e2e@example.com
+      _segment_bgp_max_ebgp_paths: 4
