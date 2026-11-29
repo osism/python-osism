@@ -128,5 +128,13 @@ NETBOX_SECONDARIES = (
 # Redfish connection timeout in seconds
 REDFISH_TIMEOUT = int(os.getenv("REDFISH_TIMEOUT", "20"))
 
+# Interoperability profile "osism manage redfish validate" checks a node
+# against. Shipped in this repo under files/redfish-profiles and installed at
+# this path by the Containerfile. Overridable for tests and installs outside
+# the image.
+REDFISH_INTEROP_PROFILE_PATH = os.getenv(
+    "REDFISH_INTEROP_PROFILE_PATH", "/etc/redfish/OpenStackIronicProfile.v1_2_0.json"
+)
+
 # NetBox connection limiting
 NETBOX_MAX_CONNECTIONS = int(os.getenv("NETBOX_MAX_CONNECTIONS", "5"))

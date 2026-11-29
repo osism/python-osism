@@ -656,6 +656,23 @@ def test_redfish_timeout_override(reload_settings, monkeypatch):
     assert settings_module.REDFISH_TIMEOUT == 45
 
 
+def test_redfish_interop_profile_path_default(reload_settings, monkeypatch):
+    monkeypatch.delenv("REDFISH_INTEROP_PROFILE_PATH", raising=False)
+    reload_settings()
+
+    assert (
+        settings_module.REDFISH_INTEROP_PROFILE_PATH
+        == "/etc/redfish/OpenStackIronicProfile.v1_2_0.json"
+    )
+
+
+def test_redfish_interop_profile_path_override(reload_settings, monkeypatch):
+    monkeypatch.setenv("REDFISH_INTEROP_PROFILE_PATH", "/tmp/profile.json")
+    reload_settings()
+
+    assert settings_module.REDFISH_INTEROP_PROFILE_PATH == "/tmp/profile.json"
+
+
 def test_netbox_max_connections_default_is_int(reload_settings, monkeypatch):
     monkeypatch.delenv("NETBOX_MAX_CONNECTIONS", raising=False)
     reload_settings()

@@ -24,6 +24,8 @@ COPY files/sonic/config_db.json /etc/sonic/config_db.json
 
 COPY files/netbox-manager/settings.toml /usr/local/config/settings.toml
 
+COPY files/redfish-profiles/ /etc/redfish/
+
 COPY files/redfishMockupCreate.py /
 
 RUN apk add --no-cache bash
