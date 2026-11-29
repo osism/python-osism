@@ -476,3 +476,170 @@ def test_clock_propagates_task_error(capsys):
 
     assert excinfo.value is error
     assert capsys.readouterr().out == ""
+
+
+# --- Firmware ---
+
+FIRMWARE_ROW = {
+    "id": "BIOS",
+    "name": "System BIOS",
+    "version": "2.10",
+    "updateable": True,
+    "manufacturer": "Example Inc.",
+    "release_date": "2026-03-12T00:00:00Z",
+    "software_id": "159",
+    "lowest_supported_version": None,
+    "error": None,
+}
+
+
+def _firmware_row(**overrides):
+    return {**FIRMWARE_ROW, **overrides}
+
+
+def _firmware_task(result=None):
+    task = MagicMock()
+    task.delay.return_value.get.return_value = result
+    return task
+
+
+def _run_firmware(args, task, lock_mock=None):
+    cmd, parsed_args = parse_args(redfish.Firmware, args)
+    with patch(
+        "osism.commands.redfish.utils.check_task_lock_and_exit",
+        lock_mock or MagicMock(),
+    ), patch("osism.tasks.conductor.get_redfish_firmware", task):
+        return cmd.take_action(parsed_args)
+
+
+def test_firmware_parser_defaults_to_table():
+    _, parsed_args = parse_args(redfish.Firmware, ["host1"])
+    assert parsed_args.hostname == "host1"
+    assert parsed_args.format == "table"
+
+
+def test_firmware_parser_accepts_json():
+    _, parsed_args = parse_args(redfish.Firmware, ["host1", "--format", "json"])
+    assert parsed_args.format == "json"
+
+
+def test_firmware_parser_rejects_unknown_format():
+    parser = make_command(redfish.Firmware).get_parser("test")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["host1", "--format", "xml"])
+
+
+def test_firmware_checks_task_lock_before_dispatch():
+    task = _firmware_task([])
+    lock_mock = MagicMock(side_effect=assert_not_called_before_lock_check(task.delay))
+
+    _run_firmware(["host1"], task, lock_mock)
+
+    lock_mock.assert_called_once_with()
+    task.delay.assert_called_once_with("host1")
+
+
+def test_firmware_table_shows_headers_and_row(capsys):
+    rc = _run_firmware(["host1"], _firmware_task([FIRMWARE_ROW]))
+
+    out = capsys.readouterr().out
+    assert "+=" in out
+    for text in [
+        "| ID ",
+        "| Name ",
+        "| Version ",
+        "| Updateable ",
+        "| Error ",
+        "| BIOS ",
+        "| System BIOS ",
+        "| True ",
+    ]:
+        assert text in out
+    # The Error column stays empty for an entry that was read
+    assert "None" not in out
+    assert rc is None
+
+
+def test_firmware_table_keeps_version_string(capsys):
+    # One row only: a second, non-numeric version would keep tabulate from
+    # treating the column as numbers and hide a missing disable_numparse
+    _run_firmware(["host1"], _firmware_task([_firmware_row(version="2.10")]))
+    assert "| 2.10 " in capsys.readouterr().out
+
+
+def test_firmware_table_renders_missing_values_as_na(capsys):
+    row = _firmware_row(version=None, updateable=None)
+    _run_firmware(["host1"], _firmware_task([row]))
+    assert capsys.readouterr().out.count("N/A") == 2
+
+
+def test_firmware_table_shows_error_row(capsys):
+    error_row = {key: None for key in FIRMWARE_ROW}
+    error_row["id"] = "/redfish/v1/UpdateService/FirmwareInventory/BIOS"
+    error_row["error"] = "Unable to connect to https://bmc. Error: timed out"
+
+    _run_firmware(["host1"], _firmware_task([error_row]))
+
+    row = capsys.readouterr().out.splitlines()[3]
+    assert [cell.strip() for cell in row.strip("|").split("|")] == [
+        "/redfish/v1/UpdateService/FirmwareInventory/BIOS",
+        "N/A",
+        "N/A",
+        "N/A",
+        "Unable to connect to https://bmc. Error: timed out",
+    ]
+
+
+def test_firmware_json_keeps_types_and_nulls(capsys):
+    error_row = {key: None for key in FIRMWARE_ROW}
+    error_row["id"] = "/redfish/v1/UpdateService/FirmwareInventory/BMC"
+    error_row["error"] = "timed out"
+    result = [FIRMWARE_ROW, error_row]
+
+    rc = _run_firmware(["host1", "--format", "json"], _firmware_task(result))
+
+    out = capsys.readouterr().out
+    assert out == json.dumps(result, indent=2) + "\n"
+    assert '"updateable": true' in out
+    assert '"updateable": null' in out
+    assert '"error": null' in out
+    assert '"error": "timed out"' in out
+    for row in json.loads(out):
+        assert set(row) == {
+            "id",
+            "name",
+            "version",
+            "updateable",
+            "manufacturer",
+            "release_date",
+            "software_id",
+            "lowest_supported_version",
+            "error",
+        }
+    assert rc is None
+
+
+@pytest.mark.parametrize("result", [[], None])
+def test_firmware_table_empty_result_prints_notice(capsys, result):
+    rc = _run_firmware(["host1"], _firmware_task(result))
+    assert capsys.readouterr().out == "No firmware inventory found for host1\n"
+    assert rc is None
+
+
+@pytest.mark.parametrize("result", [[], None])
+def test_firmware_json_empty_result_prints_empty_array(capsys, result):
+    rc = _run_firmware(["host1", "--format", "json"], _firmware_task(result))
+    assert capsys.readouterr().out == "[]\n"
+    assert rc is None
+
+
+def test_firmware_propagates_task_error(capsys):
+    error = RuntimeError("boom")
+    task = _firmware_task()
+    task.delay.return_value.get.side_effect = error
+
+    with pytest.raises(RuntimeError) as excinfo:
+        _run_firmware(["host1"], task)
+
+    assert excinfo.value is error
+    assert capsys.readouterr().out == ""

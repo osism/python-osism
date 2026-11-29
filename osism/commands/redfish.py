@@ -90,6 +90,70 @@ class Clock(Command):
         )
 
 
+class Firmware(Command):
+    """List the firmware inventory of a system.
+
+    The inventory is shown as the Redfish update service of the system
+    reports it. It can include previous or rollback images the controller
+    keeps.
+    """
+
+    def get_parser(self, prog_name):
+        parser = super(Firmware, self).get_parser(prog_name)
+        parser.add_argument(
+            "hostname",
+            type=str,
+            help="Hostname of the target system",
+        )
+        parser.add_argument(
+            "--format",
+            type=str,
+            choices=["table", "json"],
+            default="table",
+            help="Output format (default: table)",
+        )
+        return parser
+
+    def take_action(self, parsed_args):
+        # Check if tasks are locked before proceeding
+        utils.check_task_lock_and_exit()
+
+        hostname = parsed_args.hostname
+        output_format = parsed_args.format
+        logger.info(
+            f"Redfish firmware command called with hostname: {hostname}, format: {output_format}"
+        )
+
+        from osism.tasks.conductor import get_redfish_firmware
+
+        result = get_redfish_firmware.delay(hostname).get()
+
+        if output_format == "json":
+            print(json.dumps(result, indent=2) if result else "[]")
+            return
+
+        if not result:
+            print(f"No firmware inventory found for {hostname}")
+            return
+
+        table_data = []
+        for entry in result:
+            row = [entry[key] for key in ("id", "name", "version", "updateable")]
+            row = ["N/A" if value is None else value for value in row]
+            row.append(entry["error"] or "")
+            table_data.append(row)
+
+        # disable_numparse keeps versions as reported, e.g. "2.10" not "2.1"
+        print(
+            tabulate(
+                table_data,
+                headers=["ID", "Name", "Version", "Updateable", "Error"],
+                tablefmt="grid",
+                disable_numparse=True,
+            )
+        )
+
+
 class List(Command):
     def _normalize_column_name(self, column_name):
         """Normalize column name to lowercase with underscores instead of spaces."""
