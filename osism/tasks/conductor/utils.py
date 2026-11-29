@@ -138,19 +138,13 @@ def load_yaml_file(path):
         return None
 
 
-def get_redfish_connection(
-    hostname, username=None, password=None, ignore_ssl_errors=True, timeout=None
-):
-    """Create a Redfish connection to the specified hostname."""
-    from osism import settings
+def get_redfish_access(hostname, username=None, password=None):
+    """Resolve the Redfish base URL and credentials of the specified hostname.
+
+    Returns the tuple ``(base_url, username, password)``. A credential that is
+    neither passed nor found in the conductor configuration is ``None``.
+    """
     from osism.tasks import openstack
-
-    if not hostname:
-        return None
-
-    # Use configurable timeout if not provided
-    if timeout is None:
-        timeout = settings.REDFISH_TIMEOUT
 
     # Get Redfish address from Ironic driver_info
     base_url = f"https://{hostname}"
@@ -203,6 +197,24 @@ def get_redfish_connection(
             username = conductor_username
         if not password:
             password = conductor_password
+
+    return base_url, username, password
+
+
+def get_redfish_connection(
+    hostname, username=None, password=None, ignore_ssl_errors=True, timeout=None
+):
+    """Create a Redfish connection to the specified hostname."""
+    from osism import settings
+
+    if not hostname:
+        return None
+
+    # Use configurable timeout if not provided
+    if timeout is None:
+        timeout = settings.REDFISH_TIMEOUT
+
+    base_url, username, password = get_redfish_access(hostname, username, password)
 
     auth = sushy.auth.SessionOrBasicAuth(username=username, password=password)
 
