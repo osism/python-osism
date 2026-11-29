@@ -1197,3 +1197,19 @@ def test_get_redfish_firmware_task_delegates_to_get_firmware():
     assert result == ["sentinel"]
     get_firmware.assert_called_once_with("node-1")
     assert "get_redfish_firmware" in conductor.__all__
+
+
+# ---------------------------------------------------------------------------
+# validate_redfish_profile task
+# ---------------------------------------------------------------------------
+
+
+def test_validate_redfish_profile_task_delegates_to_validate_profile():
+    with patch.object(
+        conductor, "_validate_redfish_profile", return_value={"result": "PASS"}
+    ) as validate_profile:
+        result = conductor.validate_redfish_profile.__wrapped__("node-1", True)
+
+    assert result == {"result": "PASS"}
+    validate_profile.assert_called_once_with("node-1", True)
+    assert "validate_redfish_profile" in conductor.__all__
