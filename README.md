@@ -12,6 +12,9 @@
   the vendored YANG models are a different SONiC flavour to the devices.
 - [SONiC management gateway](docs/sonic-mgmt-gateway.md) — how to set the
   gateway of the management network in NetBox, and what is used without it.
+- [Redfish profile validation](docs/redfish-profile-validation.md) — how to
+  check a node with `osism manage redfish validate`, what the results mean, and
+  how to update the vendored profile and the validator.
 
 ## Running unit tests
 
