@@ -2,7 +2,7 @@
 
 import json
 from datetime import datetime, timedelta, timezone
-from unittest.mock import DEFAULT, MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, PropertyMock, call, patch
 
 import pytest
 from sushy import exceptions as sushy_exceptions
@@ -195,6 +195,48 @@ def _conn_with_managers(members):
 def _patch_utcnow(*instants):
     """Patch ``_utcnow`` to return ``instants`` one call after another."""
     return patch.object(redfish, "_utcnow", side_effect=list(instants))
+
+
+def _make_firmware(
+    identity="BIOS",
+    name="System BIOS",
+    version=None,
+    updateable=None,
+    manufacturer=None,
+    release_date=None,
+    software_id=None,
+    lowest_supported_version=None,
+):
+    firmware = MagicMock()
+    firmware.identity = identity
+    firmware.name = name
+    firmware.version = version
+    firmware.updateable = updateable
+    firmware.manufacturer = manufacturer
+    firmware.release_date = release_date
+    firmware.software_id = software_id
+    firmware.lowest_supported_version = lowest_supported_version
+    return firmware
+
+
+def _conn_with_firmware(members):
+    """Return a connection whose firmware inventory holds ``members``.
+
+    ``members`` maps each identity to the entry ``get_member`` returns for
+    it, or to the exception ``get_member`` raises for it.
+    """
+    conn = MagicMock()
+    collection = conn.get_update_service.return_value.firmware_inventory
+    collection.members_identities = tuple(members)
+
+    def get_member(identity):
+        member = members[identity]
+        if isinstance(member, Exception):
+            raise member
+        return member
+
+    collection.get_member.side_effect = get_member
+    return conn
 
 
 # ---------------------------------------------------------------------------
@@ -913,3 +955,245 @@ def test_get_redfish_clock_task_delegates_to_get_clock():
     assert result == ["sentinel"]
     get_clock.assert_called_once_with("node-1")
     assert "get_redfish_clock" in conductor.__all__
+
+
+# ---------------------------------------------------------------------------
+# get_firmware
+# ---------------------------------------------------------------------------
+
+
+def test_get_firmware_returns_populated_entry(loguru_logs):
+    firmware = _make_firmware(
+        version="2.10",
+        updateable=True,
+        manufacturer="Example Inc.",
+        release_date="2026-03-12T00:00:00Z",
+        software_id="159",
+        lowest_supported_version="1.0",
+    )
+    conn = _conn_with_firmware(
+        {"/redfish/v1/UpdateService/FirmwareInventory/BIOS": firmware}
+    )
+
+    with _patch_connection(conn):
+        result = redfish.get_firmware("node-1")
+
+    assert result == [
+        {
+            "id": "BIOS",
+            "name": "System BIOS",
+            "version": "2.10",
+            "updateable": True,
+            "manufacturer": "Example Inc.",
+            "release_date": "2026-03-12T00:00:00Z",
+            "software_id": "159",
+            "lowest_supported_version": "1.0",
+            "error": None,
+        }
+    ]
+    assert _no_problem_logs(loguru_logs)
+    assert _has_log(
+        loguru_logs, "INFO", "Retrieved 1 firmware inventory entries from node-1"
+    )
+
+
+def test_get_firmware_keeps_entry_with_only_identity_and_name():
+    conn = _conn_with_firmware(
+        {"/redfish/v1/UpdateService/FirmwareInventory/BIOS": _make_firmware()}
+    )
+
+    with _patch_connection(conn):
+        result = redfish.get_firmware("node-1")
+
+    assert result == [
+        {
+            "id": "BIOS",
+            "name": "System BIOS",
+            "version": None,
+            "updateable": None,
+            "manufacturer": None,
+            "release_date": None,
+            "software_id": None,
+            "lowest_supported_version": None,
+            "error": None,
+        }
+    ]
+
+
+def test_get_firmware_reads_entries_one_by_one_in_collection_order():
+    # Not in alphabetical order, so a sorted result would fail
+    identities = [
+        "/redfish/v1/UpdateService/FirmwareInventory/BMC",
+        "/redfish/v1/UpdateService/FirmwareInventory/BIOS",
+    ]
+    conn = _conn_with_firmware(
+        {
+            identities[0]: _make_firmware("BMC", "BMC Firmware"),
+            identities[1]: _make_firmware("BIOS", "System BIOS"),
+        }
+    )
+
+    with _patch_connection(conn):
+        result = redfish.get_firmware("node-1")
+
+    assert [row["id"] for row in result] == ["BMC", "BIOS"]
+    collection = conn.get_update_service.return_value.firmware_inventory
+    assert collection.get_member.call_args_list == [
+        call(identity) for identity in identities
+    ]
+    collection.get_members.assert_not_called()
+
+
+def test_get_firmware_result_is_json_serializable():
+    conn = _conn_with_firmware(
+        {
+            "/redfish/v1/UpdateService/FirmwareInventory/BIOS": _make_firmware(
+                version="2.10", updateable=True
+            ),
+            "/redfish/v1/UpdateService/FirmwareInventory/BMC": _make_firmware(
+                "BMC", "BMC Firmware"
+            ),
+        }
+    )
+
+    with _patch_connection(conn):
+        result = redfish.get_firmware("node-1")
+
+    assert len(result) == 2
+    assert json.loads(json.dumps(result)) == result
+
+
+def test_get_firmware_no_connection_returns_empty(loguru_logs):
+    with _patch_connection(None):
+        result = redfish.get_firmware("node-1")
+
+    assert result == []
+    assert _has_log(
+        loguru_logs, "ERROR", "Could not establish Redfish connection to node-1"
+    )
+
+
+def test_get_firmware_with_empty_inventory_returns_empty(loguru_logs):
+    with _patch_connection(_conn_with_firmware({})):
+        result = redfish.get_firmware("node-1")
+
+    assert result == []
+    assert _no_problem_logs(loguru_logs)
+
+
+def test_get_firmware_without_update_service_returns_empty(loguru_logs):
+    conn = MagicMock()
+    conn.get_update_service.side_effect = sushy_exceptions.MissingAttributeError(
+        attribute="UpdateService/@odata.id", resource="/redfish/v1/"
+    )
+
+    with _patch_connection(conn):
+        result = redfish.get_firmware("node-1")
+
+    assert result == []
+    assert _has_log(
+        loguru_logs, "ERROR", "Error retrieving firmware inventory from node-1"
+    )
+
+
+def test_get_firmware_without_firmware_inventory_returns_empty(loguru_logs):
+    # Every MagicMock has its own type, so the property stays on this mock
+    update_service = MagicMock()
+    type(update_service).firmware_inventory = PropertyMock(
+        side_effect=sushy_exceptions.MissingAttributeError(
+            attribute="FirmwareInventory/@odata.id",
+            resource="/redfish/v1/UpdateService",
+        )
+    )
+    conn = MagicMock()
+    conn.get_update_service.return_value = update_service
+
+    with _patch_connection(conn):
+        result = redfish.get_firmware("node-1")
+
+    assert result == []
+    assert _has_log(
+        loguru_logs, "ERROR", "Error retrieving firmware inventory from node-1"
+    )
+
+
+def test_get_firmware_reports_entry_that_cannot_be_read(loguru_logs):
+    error = sushy_exceptions.ConnectionError(
+        url="https://bmc.example.com", error="timed out"
+    )
+    conn = _conn_with_firmware(
+        {
+            "/redfish/v1/UpdateService/FirmwareInventory/BIOS": error,
+            "/redfish/v1/UpdateService/FirmwareInventory/BMC": _make_firmware(
+                "BMC", "BMC Firmware", version="1.2.3", updateable=False
+            ),
+        }
+    )
+
+    with _patch_connection(conn):
+        result = redfish.get_firmware("node-1")
+
+    assert result == [
+        {
+            "id": "/redfish/v1/UpdateService/FirmwareInventory/BIOS",
+            "name": None,
+            "version": None,
+            "updateable": None,
+            "manufacturer": None,
+            "release_date": None,
+            "software_id": None,
+            "lowest_supported_version": None,
+            "error": str(error),
+        },
+        {
+            "id": "BMC",
+            "name": "BMC Firmware",
+            "version": "1.2.3",
+            "updateable": False,
+            "manufacturer": None,
+            "release_date": None,
+            "software_id": None,
+            "lowest_supported_version": None,
+            "error": None,
+        },
+    ]
+    assert _has_log(loguru_logs, "WARNING", "Error reading firmware inventory entry")
+
+
+def test_get_firmware_ignores_ssl_errors():
+    with _patch_connection(_conn_with_firmware({})) as connect:
+        redfish.get_firmware("node-1")
+
+    connect.assert_called_once_with("node-1", ignore_ssl_errors=True)
+
+
+def test_get_firmware_never_calls_simple_update():
+    conn = _conn_with_firmware(
+        {
+            "/redfish/v1/UpdateService/FirmwareInventory/BIOS": _make_firmware(
+                updateable=True
+            )
+        }
+    )
+
+    with _patch_connection(conn):
+        result = redfish.get_firmware("node-1")
+
+    assert len(result) == 1
+    conn.get_update_service.return_value.simple_update.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# get_redfish_firmware task
+# ---------------------------------------------------------------------------
+
+
+def test_get_redfish_firmware_task_delegates_to_get_firmware():
+    with patch.object(
+        conductor, "_get_redfish_firmware", return_value=["sentinel"]
+    ) as get_firmware:
+        result = conductor.get_redfish_firmware.__wrapped__("node-1")
+
+    assert result == ["sentinel"]
+    get_firmware.assert_called_once_with("node-1")
+    assert "get_redfish_firmware" in conductor.__all__

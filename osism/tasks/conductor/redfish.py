@@ -440,3 +440,78 @@ def get_clock(hostname):
     except Exception as exc:
         logger.error(f"Error retrieving manager clocks from {hostname}: {exc}")
         return []
+
+
+def get_firmware(hostname):
+    """
+    Get the firmware inventory of a system from its Redfish update service.
+
+    Every entry the controller lists is returned, in the controller's order.
+    This can include previous or rollback images. Values are passed through
+    as the controller sent them, None for a value it omits.
+
+    An entry that cannot be read is returned as a row with its member path as
+    id, None for the other values and the exception text in error. Every
+    other row has error set to None.
+
+    Args:
+        hostname (str): The hostname of the target system
+
+    Returns:
+        list: One dictionary per inventory entry or empty list if failed
+    """
+    try:
+        redfish_conn = get_redfish_connection(hostname, ignore_ssl_errors=True)
+
+        if not redfish_conn:
+            logger.error(f"Could not establish Redfish connection to {hostname}")
+            return []
+
+        collection = redfish_conn.get_update_service().firmware_inventory
+        firmware = []
+
+        # get_members() would drop an entry that answers 404 and abort on any
+        # other error, so each entry is read on its own
+        for identity in collection.members_identities:
+            try:
+                entry = collection.get_member(identity)
+                firmware.append(
+                    {
+                        "id": entry.identity,
+                        "name": entry.name,
+                        "version": entry.version,
+                        "updateable": entry.updateable,
+                        "manufacturer": entry.manufacturer,
+                        "release_date": entry.release_date,
+                        "software_id": entry.software_id,
+                        "lowest_supported_version": entry.lowest_supported_version,
+                        "error": None,
+                    }
+                )
+
+            except Exception as exc:
+                logger.warning(
+                    f"Error reading firmware inventory entry {identity} on {hostname}: {exc}"
+                )
+                firmware.append(
+                    {
+                        "id": identity,
+                        "name": None,
+                        "version": None,
+                        "updateable": None,
+                        "manufacturer": None,
+                        "release_date": None,
+                        "software_id": None,
+                        "lowest_supported_version": None,
+                        "error": str(exc),
+                    }
+                )
+
+        logger.info(
+            f"Retrieved {len(firmware)} firmware inventory entries from {hostname}"
+        )
+        return firmware
+
+    except Exception as exc:
+        logger.error(f"Error retrieving firmware inventory from {hostname}: {exc}")
+        return []
