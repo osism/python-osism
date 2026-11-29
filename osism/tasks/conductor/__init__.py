@@ -11,6 +11,9 @@ from osism.tasks.conductor.ironic import sync_ironic as _sync_ironic
 from osism.tasks.conductor.redfish import get_clock as _get_redfish_clock
 from osism.tasks.conductor.redfish import get_firmware as _get_redfish_firmware
 from osism.tasks.conductor.redfish import get_resources as _get_redfish_resources
+from osism.tasks.conductor.redfish_profile import (
+    validate_profile as _validate_redfish_profile,
+)
 from osism.tasks.conductor.sonic import sync_sonic as _sync_sonic
 from osism.tasks.conductor.sonic import get_devices as _get_sonic_devices
 
@@ -98,6 +101,11 @@ def get_redfish_firmware(self, hostname):
     return _get_redfish_firmware(hostname)
 
 
+@app.task(bind=True, name="osism.tasks.conductor.validate_redfish_profile")
+def validate_redfish_profile(self, hostname, full=False):
+    return _validate_redfish_profile(hostname, full)
+
+
 @app.task(bind=True, name="osism.tasks.conductor.get_sonic_devices")
 def get_sonic_devices(self, device_name=None):
     return _get_sonic_devices(device_name)
@@ -113,4 +121,5 @@ __all__ = [
     "sync_netbox",
     "sync_ironic",
     "sync_sonic",
+    "validate_redfish_profile",
 ]
