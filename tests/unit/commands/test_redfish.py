@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import configparser
 import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -643,3 +645,340 @@ def test_firmware_propagates_task_error(capsys):
 
     assert excinfo.value is error
     assert capsys.readouterr().out == ""
+
+
+# --- Validate ---
+
+
+def _instance(result, message, uri="/redfish/v1/Systems/1"):
+    return {
+        "uri": uri,
+        "property": "/PowerState",
+        "result": result,
+        "value": None,
+        "message": message,
+    }
+
+
+def _requirement(result, *instances, requirement="/PowerState"):
+    return {
+        "resource": "ComputerSystem",
+        "requirement": requirement,
+        "result": result,
+        "instances": list(instances),
+    }
+
+
+def _validate_result(**overrides):
+    return {
+        "hostname": "host1",
+        "address": "https://192.0.2.10",
+        "profile": "OpenStackIronicProfile (v1.2.0)",
+        "validator_version": "3.0.5",
+        "scope": "profile",
+        "service": {
+            "product": "Example BMC",
+            "manufacturer": "Example Inc.",
+            "model": "X1",
+            "firmware_version": "1.2.3",
+        },
+        "result": "PASS",
+        "summary": {"pass": 1, "warn": 0, "fail": 0, "skip": 0},
+        "requirements": [_requirement("PASS", _instance("PASS", "Property present"))],
+        "unreadable": [],
+        "error": None,
+        **overrides,
+    }
+
+
+VALIDATE_PASS = _validate_result()
+VALIDATE_FAIL = _validate_result(
+    result="FAIL",
+    summary={"pass": 0, "warn": 0, "fail": 1, "skip": 0},
+    requirements=[
+        _requirement(
+            "FAIL",
+            _instance("PASS", "Property present", uri="/redfish/v1/Systems/1"),
+            _instance("FAIL", "Read Requirement Error", uri="/redfish/v1/Systems/2"),
+        )
+    ],
+)
+VALIDATE_INCOMPLETE = _validate_result(
+    result="INCOMPLETE",
+    unreadable=[{"uri": "/redfish/v1/Systems/2", "status": 500, "error": None}],
+)
+VALIDATE_ERROR = _validate_result(
+    service=None,
+    result="ERROR",
+    summary={"pass": 0, "warn": 0, "fail": 0, "skip": 0},
+    requirements=[],
+    error="No Redfish credentials found for host1",
+)
+
+
+def _validate_task(result=None):
+    task = MagicMock()
+    task.delay.return_value.get.return_value = result
+    return task
+
+
+def _run_validate(args, task, lock_mock=None):
+    cmd, parsed_args = parse_args(redfish.Validate, args)
+    with patch(
+        "osism.commands.redfish.utils.check_task_lock_and_exit",
+        lock_mock or MagicMock(),
+    ), patch("osism.tasks.conductor.validate_redfish_profile", task):
+        return cmd.take_action(parsed_args)
+
+
+def test_validate_parser_defaults():
+    _, parsed_args = parse_args(redfish.Validate, ["host1"])
+    assert parsed_args.hostname == "host1"
+    assert parsed_args.format == "table"
+    assert parsed_args.full is False
+
+
+def test_validate_parser_accepts_options():
+    _, parsed_args = parse_args(
+        redfish.Validate, ["host1", "--format", "json", "--full"]
+    )
+    assert parsed_args.format == "json"
+    assert parsed_args.full is True
+
+
+def test_validate_parser_rejects_unknown_format():
+    parser = make_command(redfish.Validate).get_parser("test")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["host1", "--format", "yaml"])
+
+
+def test_validate_checks_task_lock_before_dispatch():
+    task = _validate_task(VALIDATE_PASS)
+    lock_mock = MagicMock(side_effect=assert_not_called_before_lock_check(task.delay))
+
+    _run_validate(["host1"], task, lock_mock)
+
+    lock_mock.assert_called_once_with()
+    task.delay.assert_called_once()
+
+
+@pytest.mark.parametrize("args, full", [([], False), (["--full"], True)])
+def test_validate_passes_scope_to_task(args, full):
+    task = _validate_task(VALIDATE_PASS)
+
+    _run_validate(["host1", *args], task)
+
+    task.delay.assert_called_once_with("host1", full)
+
+
+def test_validate_table_pass(capsys):
+    assert _run_validate(["host1"], _validate_task(VALIDATE_PASS)) == 0
+
+    out = capsys.readouterr().out
+    assert out.splitlines()[:3] == [
+        "Profile: OpenStackIronicProfile (v1.2.0)",
+        "Service: https://192.0.2.10 (Example Inc. X1, firmware 1.2.3)",
+        "Scope: profile subtrees",
+    ]
+    header = out.splitlines()[4]
+    assert [column.strip() for column in header.strip("|").split("|")] == [
+        "Resource",
+        "Requirement",
+        "Result",
+        "Instances",
+        "Message",
+    ]
+    assert "Property present" not in out
+    assert "Unreadable: " not in out
+    assert out.splitlines()[-1] == "Result: PASS (pass: 1, warn: 0, fail: 0, skip: 0)"
+
+
+def test_validate_table_fail_names_the_failing_resource(capsys):
+    assert _run_validate(["host1"], _validate_task(VALIDATE_FAIL)) == 1
+
+    out = capsys.readouterr().out
+    assert "| /redfish/v1/Systems/2: Read Requirement Error |" in out
+    assert "/redfish/v1/Systems/1" not in out
+    assert "Result: FAIL (pass: 0, warn: 0, fail: 1, skip: 0)" in out
+
+
+def test_validate_table_incomplete_shows_rows_and_unreadable(capsys):
+    assert _run_validate(["host1"], _validate_task(VALIDATE_INCOMPLETE)) == 2
+
+    out = capsys.readouterr().out
+    assert "| ComputerSystem " in out
+    assert out.splitlines()[-2:] == [
+        "Unreadable: /redfish/v1/Systems/2 (HTTP 500)",
+        "Result: INCOMPLETE (pass: 1, warn: 0, fail: 0, skip: 0)",
+    ]
+
+
+def test_validate_table_error_prints_no_table(capsys, loguru_logs):
+    assert _run_validate(["host1"], _validate_task(VALIDATE_ERROR)) == 2
+
+    assert capsys.readouterr().out == ""
+    assert {
+        "level": "ERROR",
+        "message": "No Redfish credentials found for host1",
+    } in loguru_logs
+
+
+def test_validate_table_full_scope_and_missing_service_values(capsys):
+    result = _validate_result(
+        scope="full",
+        service={
+            "product": "N/A",
+            "manufacturer": None,
+            "model": None,
+            "firmware_version": None,
+        },
+    )
+
+    _run_validate(["host1", "--full"], _validate_task(result))
+
+    out = capsys.readouterr().out
+    assert "Service: https://192.0.2.10 (N/A N/A, firmware N/A)" in out
+    assert "Scope: full service" in out
+
+
+@pytest.mark.parametrize(
+    "status, error, line",
+    [
+        (500, None, "Unreadable: /redfish/v1/Systems/1/Bios (HTTP 500)"),
+        (None, "timed out", "Unreadable: /redfish/v1/Systems/1/Bios (timed out)"),
+    ],
+)
+def test_validate_table_lists_unreadable_resources(capsys, status, error, line):
+    resource = {"uri": "/redfish/v1/Systems/1/Bios", "status": status, "error": error}
+
+    result = _validate_result(result="INCOMPLETE", unreadable=[resource])
+
+    _run_validate(["host1"], _validate_task(result))
+
+    assert line in capsys.readouterr().out.splitlines()
+
+
+def test_validate_table_shows_resource_level_requirement(capsys):
+    result = _validate_result(
+        requirements=[
+            _requirement(
+                "FAIL", _instance("FAIL", "Not found", uri=None), requirement=""
+            )
+        ]
+    )
+
+    _run_validate(["host1"], _validate_task(result))
+
+    out = capsys.readouterr().out
+    assert "| (resource) " in out
+    assert "| Not found " in out
+
+
+@pytest.mark.parametrize(
+    "row, expected",
+    [
+        (_requirement("PASS", _instance("PASS", "Property present")), ""),
+        # Without URIs the messages of all resources are the same
+        (
+            _requirement(
+                "SKIP",
+                _instance("SKIP", "Skip: Cannot test", uri="/1"),
+                _instance("SKIP", "Skip: Cannot test", uri="/2"),
+                _instance("SKIP", "Skip: Not present", uri="/3"),
+            ),
+            "Skip: Cannot test\nSkip: Not present",
+        ),
+        (
+            _requirement(
+                "WARN",
+                _instance("WARN", "No Allow header", uri="/1"),
+                _instance("SKIP", "Skip: Cannot test", uri="/2"),
+            ),
+            "/1: No Allow header",
+        ),
+        # Every line names its resource, not only the first one of a message
+        (
+            _requirement(
+                "FAIL",
+                _instance("FAIL", "First\nSecond\nFirst", uri="/1"),
+                _instance("FAIL", "First", uri="/2"),
+                _instance("FAIL", "Not found", uri=None),
+            ),
+            "/1: First\n/1: Second\n/2: First\nNot found",
+        ),
+    ],
+)
+def test_validate_message_column(row, expected):
+    assert make_command(redfish.Validate)._format_message(row) == expected
+
+
+@pytest.mark.parametrize(
+    "result, exit_code",
+    [
+        (VALIDATE_PASS, 0),
+        (VALIDATE_FAIL, 1),
+        (VALIDATE_INCOMPLETE, 2),
+        (VALIDATE_ERROR, 2),
+    ],
+)
+def test_validate_json_prints_only_the_result(capsys, result, exit_code):
+    args = ["host1", "--format", "json"]
+
+    assert _run_validate(args, _validate_task(result)) == exit_code
+    assert capsys.readouterr().out == json.dumps(result, indent=2) + "\n"
+
+
+def _broken_validate_task(step):
+    """Return a task that fails when it is sent or when its result is read."""
+    task = MagicMock()
+    error = RuntimeError("boom")
+    if step == "delay":
+        task.delay.side_effect = error
+    else:
+        task.delay.return_value.get.side_effect = error
+    return task
+
+
+VALIDATE_TASK_ERROR = "Validation of host1 could not run: RuntimeError: boom"
+
+
+@pytest.mark.parametrize("step", ["delay", "get"])
+def test_validate_table_task_error_returns_2(capsys, loguru_logs, step):
+    assert _run_validate(["host1"], _broken_validate_task(step)) == 2
+
+    assert capsys.readouterr().out == ""
+    errors = [r["message"] for r in loguru_logs if r["level"] == "ERROR"]
+    assert errors == [VALIDATE_TASK_ERROR]
+
+
+@pytest.mark.parametrize("step", ["delay", "get"])
+@pytest.mark.parametrize("args, scope", [([], "profile"), (["--full"], "full")])
+def test_validate_json_task_error_prints_error_result(capsys, step, args, scope):
+    args = ["host1", "--format", "json", *args]
+
+    assert _run_validate(args, _broken_validate_task(step)) == 2
+
+    # The same keys as a result of the conductor
+    assert json.loads(capsys.readouterr().out) == {
+        "hostname": "host1",
+        "address": None,
+        "profile": None,
+        "validator_version": None,
+        "scope": scope,
+        "service": None,
+        "result": "ERROR",
+        "summary": {"pass": 0, "warn": 0, "fail": 0, "skip": 0},
+        "requirements": [],
+        "unreadable": [],
+        "error": VALIDATE_TASK_ERROR,
+    }
+
+
+def test_validate_is_registered_as_a_command():
+    config = configparser.ConfigParser()
+    config.read(Path(__file__).parents[3] / "setup.cfg")
+
+    assert (
+        "manage redfish validate = osism.commands.redfish:Validate"
+        in config["options.entry_points"]["osism.commands"]
+    )

@@ -371,3 +371,119 @@ class List(Command):
         self._filter_and_display_table(
             device_functions, column_mappings, selected_columns
         )
+
+
+class Validate(Command):
+    """Validate a node against Ironic's Redfish interoperability profile.
+
+    The run is read-only. The exit code is 0 if the node passes, 1 if it
+    misses a mandatory requirement, and 2 if the validation is incomplete or
+    could not run.
+    """
+
+    def get_parser(self, prog_name):
+        parser = super(Validate, self).get_parser(prog_name)
+        parser.add_argument(
+            "hostname",
+            type=str,
+            help="Hostname of the target system",
+        )
+        parser.add_argument(
+            "--format",
+            type=str,
+            choices=["table", "json"],
+            default="table",
+            help="Output format (default: table)",
+        )
+        parser.add_argument(
+            "--full",
+            action="store_true",
+            help="Crawl the whole Redfish service instead of the subtrees the profile covers",
+        )
+        return parser
+
+    def take_action(self, parsed_args):
+        # Check if tasks are locked before proceeding
+        utils.check_task_lock_and_exit()
+
+        hostname = parsed_args.hostname
+        logger.info(
+            f"Validating the Redfish service of {hostname}, this can take several minutes"
+        )
+
+        from osism.tasks.conductor import validate_redfish_profile
+        from osism.tasks.conductor.redfish_profile import new_result
+
+        try:
+            result = validate_redfish_profile.delay(hostname, parsed_args.full).get()
+        except Exception as exc:
+            # For example the broker is down or the worker is lost. Uncaught,
+            # the exit code would be 1, which means FAIL.
+            result = new_result(hostname, parsed_args.full)
+            result.update(
+                result="ERROR",
+                error=f"Validation of {hostname} could not run: "
+                f"{type(exc).__name__}: {exc}",
+            )
+
+        if parsed_args.format == "json":
+            print(json.dumps(result, indent=2))
+        elif result["result"] == "ERROR":
+            logger.error(result["error"])
+        else:
+            self._print_result(result)
+
+        return {"PASS": 0, "FAIL": 1}.get(result["result"], 2)
+
+    def _print_result(self, result):
+        service = {
+            key: "N/A" if value is None else value
+            for key, value in result["service"].items()
+        }
+        scope = "full service" if result["scope"] == "full" else "profile subtrees"
+        print(f"Profile: {result['profile']}")
+        print(
+            f"Service: {result['address']} ({service['manufacturer']} "
+            f"{service['model']}, firmware {service['firmware_version']})"
+        )
+        print(f"Scope: {scope}")
+
+        print(
+            tabulate(
+                [
+                    [
+                        row["resource"],
+                        row["requirement"] or "(resource)",
+                        row["result"],
+                        len(row["instances"]),
+                        self._format_message(row),
+                    ]
+                    for row in result["requirements"]
+                ],
+                headers=["Resource", "Requirement", "Result", "Instances", "Message"],
+                tablefmt="grid",
+            )
+        )
+
+        for resource in result["unreadable"]:
+            reason = resource["error"] or f"HTTP {resource['status']}"
+            print(f"Unreadable: {resource['uri']} ({reason})")
+
+        summary = ", ".join(f"{name}: {n}" for name, n in result["summary"].items())
+        print(f"Result: {result['result']} ({summary})")
+
+    def _format_message(self, row):
+        """Return the distinct messages behind the result of a row."""
+        if row["result"] == "PASS":
+            return ""
+
+        lines = []
+        for instance in row["instances"]:
+            if instance["result"] != row["result"]:
+                continue
+            # The operator needs to know which resource fails
+            show_uri = row["result"] != "SKIP" and instance["uri"]
+            prefix = f"{instance['uri']}: " if show_uri else ""
+            # The validator joins several messages of a property with newlines
+            lines += [prefix + line for line in instance["message"].splitlines()]
+        return "\n".join(dict.fromkeys(lines))
