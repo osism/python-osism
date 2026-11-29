@@ -16,6 +16,8 @@ from osism.tasks.conductor.utils import (
     deep_compare,
     deep_decrypt,
     deep_merge,
+    get_redfish_access,
+    get_redfish_connection,
     load_yaml_file,
 )
 
@@ -590,3 +592,121 @@ def test_get_conductor_redfish_address_swallows_exception():
         side_effect=RuntimeError("boom"),
     ):
         assert _get_conductor_redfish_address(object()) is None
+
+
+# ---------------------------------------------------------------------------
+# get_redfish_access / get_redfish_connection
+# ---------------------------------------------------------------------------
+
+CONDUCTOR_UTILS = "osism.tasks.conductor.utils"
+
+
+@pytest.fixture
+def redfish_access(mocker):
+    """Replace every source get_redfish_access reads from.
+
+    By default NetBox knows the device, Ironic has no node, and the conductor
+    configuration has credentials but no address.
+    """
+    env = MagicMock()
+    env.device = object()
+    env.nb.dcim.devices.get.return_value = env.device
+    env.node_show.return_value = None
+    env.address.return_value = None
+    env.credentials.return_value = ("admin", "s3cret")
+
+    mocker.patch("osism.utils.nb", new=env.nb, create=True)
+    mocker.patch("osism.tasks.openstack.baremetal_node_show", env.node_show)
+    mocker.patch(f"{CONDUCTOR_UTILS}._get_conductor_redfish_address", env.address)
+    mocker.patch(
+        f"{CONDUCTOR_UTILS}._get_conductor_redfish_credentials", env.credentials
+    )
+    return env
+
+
+def test_get_redfish_access_prefers_ironic_address(redfish_access):
+    redfish_access.node_show.return_value = {
+        "driver_info": {"redfish_address": "https://ironic.example"}
+    }
+    redfish_access.address.return_value = "https://conductor.example"
+
+    assert get_redfish_access("node-1") == (
+        "https://ironic.example",
+        "admin",
+        "s3cret",
+    )
+
+
+@pytest.mark.parametrize(
+    "node_show", [{"return_value": None}, {"side_effect": RuntimeError("boom")}]
+)
+def test_get_redfish_access_falls_back_to_conductor_address(redfish_access, node_show):
+    redfish_access.node_show.configure_mock(**node_show)
+    redfish_access.address.return_value = "https://conductor.example"
+
+    base_url, _, _ = get_redfish_access("node-1")
+
+    assert base_url == "https://conductor.example"
+    redfish_access.address.assert_called_once_with(redfish_access.device)
+
+
+def test_get_redfish_access_falls_back_to_hostname(redfish_access):
+    base_url, _, _ = get_redfish_access("node-1")
+
+    assert base_url == "https://node-1"
+
+
+def test_get_redfish_access_without_netbox_has_no_credentials(mocker):
+    # The real credential lookup has to cope with the missing device
+    mocker.patch("osism.utils.nb", new=None, create=True)
+    mocker.patch("osism.tasks.openstack.baremetal_node_show", return_value=None)
+
+    assert get_redfish_access("node-1") == ("https://node-1", None, None)
+
+
+def test_get_redfish_access_survives_netbox_error(redfish_access, loguru_logs):
+    redfish_access.nb.dcim.devices.get.side_effect = RuntimeError("boom")
+
+    assert get_redfish_access("node-1") == ("https://node-1", "admin", "s3cret")
+
+    redfish_access.credentials.assert_called_once_with(None)
+    assert any(
+        record["level"] == "WARNING"
+        and "Could not resolve hostname node-1 via NetBox: boom" in record["message"]
+        for record in loguru_logs
+    )
+
+
+def test_get_redfish_access_keeps_passed_credentials(redfish_access):
+    assert get_redfish_access("node-1", "root", "calvin") == (
+        "https://node-1",
+        "root",
+        "calvin",
+    )
+    redfish_access.credentials.assert_not_called()
+
+
+def test_get_redfish_connection_empty_hostname_returns_none():
+    with patch(f"{CONDUCTOR_UTILS}.get_redfish_access") as access:
+        assert get_redfish_connection("") is None
+
+    access.assert_not_called()
+
+
+def test_get_redfish_connection_uses_resolved_access():
+    with patch(
+        f"{CONDUCTOR_UTILS}.get_redfish_access",
+        return_value=("https://bmc.example", "admin", "s3cret"),
+    ) as access, patch(f"{CONDUCTOR_UTILS}.sushy") as sushy:
+        result = get_redfish_connection("node-1")
+
+    access.assert_called_once_with("node-1", None, None)
+    sushy.auth.SessionOrBasicAuth.assert_called_once_with(
+        username="admin", password="s3cret"
+    )
+    sushy.Sushy.assert_called_once_with(
+        "https://bmc.example",
+        auth=sushy.auth.SessionOrBasicAuth.return_value,
+        verify=False,
+    )
+    assert result is sushy.Sushy.return_value
