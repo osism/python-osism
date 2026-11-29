@@ -14,7 +14,7 @@ fastapi==0.165.0
 flower==2.2.0
 hiredis==3.5.0
 jc==1.26.2
-keystoneauth1==5.19.0
+keystoneauth1==5.20.0
 kombu[redis]==5.7.0
 kubernetes==37.0.3
 loguru==0.8.0

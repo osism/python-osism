@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "2ee16c1b9754d8b3e9c6942cf89d27bc3d42ab22ec5feb0526d35411a8f3748b"
+            "sha256": "9f30133f79d097c14ac74af3107e9c307d8dff5a2f8a3afa1210709eb48a86e5"
         },
         "pipfile-spec": 6,
         "requires": {},
@@ -1360,12 +1360,12 @@
         },
         "keystoneauth1": {
             "hashes": [
-                "sha256:4dcfa141e63836d2d16edd086494cb5cb3aa92fc7f57c9ff33086e180557f638",
-                "sha256:c344dbe0d096a01b37e2c282f4ece5c6e96d50811da791c676ef8ef967f45133"
+                "sha256:7e19fe0029b2afb62a5833295dac54d587d175fda9f04c6182865ad719f5f87f",
+                "sha256:c72a66b3c8546602be8fd1de86fdee71390b4983188489cffe049ed71e28375d"
             ],
             "index": "pypi",
             "markers": "python_version >= '3.11'",
-            "version": "==5.19.0"
+            "version": "==5.20.0"
         },
         "kombu": {
             "extras": [
