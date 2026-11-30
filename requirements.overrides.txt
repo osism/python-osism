@@ -1,4 +1,4 @@
 # Versions for packages that python-osism does not pin itself but that
 # several bundled tools pin, each differently. They resolve together in a
 # single uv run (see Containerfile), so one version has to be chosen here.
-typer==0.29.2
+typer==0.29.3
