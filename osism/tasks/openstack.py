@@ -512,6 +512,40 @@ def get_cloud_password(cloud):
         return None
 
 
+SECURE_FILES = {
+    "/etc/openstack/secure.yml": "/tmp/secure.yml",
+    "/etc/openstack/secure.yaml": "/tmp/secure.yaml",
+}
+
+
+def _is_vault_encrypted(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(len(b"$ANSIBLE_VAULT")) == b"$ANSIBLE_VAULT"
+    except OSError:
+        return False
+
+
+def find_secure_file():
+    """Return the first plain-text secure.yml/secure.yaml, or None.
+
+    openstacksdk cannot read Ansible Vault, so an encrypted file is skipped
+    with a warning; os_password_<cloud> in secrets.yml replaces it.
+    """
+    for path in SECURE_FILES:
+        if not os.path.exists(path):
+            continue
+        if _is_vault_encrypted(path):
+            logger.warning(
+                f"Ignoring {path}: it is vault-encrypted and cannot be read. "
+                "Use os_password_<cloud> in "
+                "/opt/configuration/environments/openstack/secrets.yml instead"
+            )
+            continue
+        return path
+    return None
+
+
 def get_cloud_helpers():
     return setup_cloud_environment, get_openstack_connection, cleanup_cloud_environment
 
@@ -546,14 +580,8 @@ def setup_cloud_environment(cloud):
 
     # Fallback: check if /etc/openstack/secure.yml exists (backward compatibility)
     if not password:
-        # Check for secure.yml
-        if os.path.exists("/etc/openstack/secure.yml"):
-            src_secure = "/etc/openstack/secure.yml"
-            dst_secure = "/tmp/secure.yml"
-        elif os.path.exists("/etc/openstack/secure.yaml"):
-            src_secure = "/etc/openstack/secure.yaml"
-            dst_secure = "/tmp/secure.yaml"
-        else:
+        src_secure = find_secure_file()
+        if src_secure is None:
             cloud_normalized = cloud.replace("-", "_")
             logger.error(
                 f"No credentials found for cloud '{cloud}'. "
@@ -561,6 +589,7 @@ def setup_cloud_environment(cloud):
                 "/opt/configuration/environments/openstack/secrets.yml"
             )
             return None, temp_files_to_cleanup, original_cwd, False
+        dst_secure = SECURE_FILES[src_secure]
 
         logger.debug(
             f"Using /opt/configuration/environments/openstack/secure.yml for cloud '{cloud}'"
@@ -682,10 +711,6 @@ def get_openstack_connection(cloud, password=None):
     import openstack
     import keystoneauth1.exceptions
 
-    secure_yml_exists = os.path.exists("/etc/openstack/secure.yml") or os.path.exists(
-        "/etc/openstack/secure.yaml"
-    )
-
     def try_connect(use_password):
         if use_password:
             return openstack.connect(cloud=cloud, auth={"password": use_password})
@@ -703,7 +728,7 @@ def get_openstack_connection(cloud, password=None):
             conn = try_connect(password)
             return test_connection(conn)
         except keystoneauth1.exceptions.http.Unauthorized:
-            if secure_yml_exists:
+            if find_secure_file() is not None:
                 logger.debug(
                     f"Password from secrets.yml failed for cloud '{cloud}', "
                     "trying secure.yml fallback"
