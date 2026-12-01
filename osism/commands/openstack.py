@@ -18,13 +18,24 @@ class _PassthroughParser(argparse.ArgumentParser):
     wrapper consume only its own options (``--cloud``) and forward everything
     else verbatim, preserving order.
 
-    Note: cliff's *app-level* parser still consumes its own global options
-    (``--debug``, ``-v``/``-q``, ``--log-file``) before this parser ever runs,
-    so those cannot be forwarded to the OpenStack CLI.
+    cliff's *app-level* parser consumes its own global options (``--debug``,
+    ``-h``/``--help``, ``-v``/``-q``, ``--version``, ``--log-file``) wherever
+    they appear, but not after a ``--``. A leading ``--`` is removed, so
+    ``osism openstack -- --debug server list`` runs ``openstack --debug
+    server list``. The OpenStack CLI rejects a leading ``--``, so this is
+    unambiguous; a ``--`` anywhere else is forwarded unchanged.
     """
 
     def parse_args(self, args=None, namespace=None):
         namespace, arguments = self.parse_known_args(args, namespace)
+        if arguments[:1] == ["--"]:
+            arguments = arguments[1:]
+        # Cloud setup runs for namespace.cloud; a --cloud after the leading
+        # "--" would reach the OpenStack CLI instead. A forwarded "--" ends
+        # the check: after it, --cloud is a literal argument.
+        options = arguments[: arguments.index("--")] if "--" in arguments else arguments
+        if any(a == "--cloud" or a.startswith("--cloud=") for a in options):
+            self.error("--cloud must come before '--'")
         namespace.arguments = arguments
         return namespace
 
@@ -37,7 +48,10 @@ class Run(Command):
     subcommand, e.g. ``osism openstack --os-region-name RegionOne server
     list``. Select the cloud profile with ``--cloud`` rather than
     ``--os-cloud``; the latter is injected automatically and rejected when
-    passed through.
+    passed through. Options the osism CLI itself uses (--debug, -h/--help,
+    -v, -q, --version, --log-file) need a leading "--": e.g. "osism
+    openstack -- --debug server list" or "osism openstack -- server list
+    --help".
     """
 
     def get_parser(self, prog_name):
