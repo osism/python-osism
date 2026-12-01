@@ -48,6 +48,18 @@ def _exists_only(fake_os, *paths):
     fake_os.path.exists.side_effect = lambda path: path in existing
 
 
+VAULT_HEADER = b"$ANSIBLE_VAULT;1.1;AES256\n6162636465\n"
+
+
+def _files_with_content(mocker, contents):
+    """Patch ``open`` so each path in ``contents`` reads the given bytes."""
+
+    def fake_open(path, mode="r"):
+        return mocker.mock_open(read_data=contents.get(path, b""))(path, mode)
+
+    return mocker.patch("builtins.open", side_effect=fake_open)
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -348,6 +360,40 @@ def test_setup_cloud_environment_no_credentials(cloud_env, loguru_logs):
     assert _has_log(loguru_logs, "ERROR", "os_password_admin_system")
 
 
+def test_setup_cloud_environment_ignores_vault_encrypted_secure_yml(
+    mocker, cloud_env, loguru_logs
+):
+    """An encrypted secure.yml is not copied: the error points at
+    ``os_password_<cloud>`` instead of an unreadable file reaching the SDK."""
+    cloud_env.get_cloud_password.return_value = None
+    _exists_only(cloud_env.os, "/etc/openstack/secure.yml")
+    _files_with_content(mocker, {"/etc/openstack/secure.yml": VAULT_HEADER})
+
+    result = openstack_tasks.setup_cloud_environment("admin")
+
+    assert result == (None, [], "/orig", False)
+    cloud_env.shutil.copy2.assert_not_called()
+    cloud_env.os.chdir.assert_not_called()
+    assert _has_log(loguru_logs, "WARNING", "vault-encrypted")
+    assert _has_log(loguru_logs, "ERROR", "Set 'os_password_admin'")
+
+
+def test_setup_cloud_environment_encrypted_yml_plain_yaml(mocker, cloud_env):
+    """An encrypted secure.yml is skipped in favour of a plain secure.yaml."""
+    cloud_env.get_cloud_password.return_value = None
+    _exists_only(
+        cloud_env.os, "/etc/openstack/secure.yml", "/etc/openstack/secure.yaml"
+    )
+    _files_with_content(mocker, {"/etc/openstack/secure.yml": VAULT_HEADER})
+
+    result = openstack_tasks.setup_cloud_environment("admin")
+
+    cloud_env.shutil.copy2.assert_called_once_with(
+        "/etc/openstack/secure.yaml", "/tmp/secure.yaml"
+    )
+    assert result == (None, ["/tmp/secure.yaml"], "/orig", True)
+
+
 def test_setup_cloud_environment_copy_error(cloud_env, loguru_logs):
     """A failing copy in the fallback branch fails the setup."""
     cloud_env.get_cloud_password.return_value = None
@@ -452,6 +498,22 @@ def test_connection_password_unauthorized_without_secure_yml(mock_connect, logur
 
     assert excinfo.value.code == 1
     assert _has_log(loguru_logs, "ERROR", "os_password_admin_system")
+
+
+def test_connection_password_unauthorized_with_encrypted_secure_yml(
+    mocker, mock_connect, mock_os, loguru_logs
+):
+    """An encrypted secure.yml is no fallback: ``Unauthorized`` exits with
+    the ``os_password_<cloud>`` hint instead of retrying."""
+    _exists_only(mock_os, "/etc/openstack/secure.yml")
+    _files_with_content(mocker, {"/etc/openstack/secure.yml": VAULT_HEADER})
+    mock_connect.side_effect = Unauthorized()
+
+    with pytest.raises(SystemExit):
+        openstack_tasks.get_openstack_connection("admin", password="wrong")
+
+    mock_connect.assert_called_once_with(cloud="admin", auth={"password": "wrong"})
+    assert _has_log(loguru_logs, "ERROR", "Check 'os_password_admin'")
 
 
 def test_connection_password_missing_options(mock_connect, loguru_logs):
@@ -593,3 +655,28 @@ def test_run_openstack_command_with_cloud_aborts_on_setup_failure(
     command_env.run.assert_not_called()
     command_env.cleanup.assert_called_once_with([], "/orig")
     assert _has_log(loguru_logs, "ERROR", "cloud environment setup failed")
+
+
+# ---------------------------------------------------------------------------
+# _is_vault_encrypted (real files)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        (VAULT_HEADER, True),
+        (b"clouds:\n  admin:\n    auth:\n      password: x\n", False),
+        (b"", False),
+    ],
+    ids=["encrypted", "plain", "empty"],
+)
+def test_is_vault_encrypted(tmp_path, content, expected):
+    path = tmp_path / "secure.yml"
+    path.write_bytes(content)
+
+    assert openstack_tasks._is_vault_encrypted(str(path)) is expected
+
+
+def test_is_vault_encrypted_unreadable(tmp_path):
+    assert openstack_tasks._is_vault_encrypted(str(tmp_path / "missing")) is False
