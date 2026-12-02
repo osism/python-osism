@@ -5,6 +5,107 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.20261202.0] - 2026-12-02
+
+### Added
+- Collect LLDP neighbours on SONiC switches for the cabling check (osism/python-osism@ca48f175)
+- Add NetBox device lookups and the vendor alias index for resolving LLDP neighbours (osism/python-osism@5f11d95a)
+- Add comparison of LLDP neighbours with NetBox cabling to detect missing, mismatched and swapped cables (osism/python-osism@4a04fa8b)
+- Add a Redfish firmware inventory reader and the `osism manage redfish firmware` command to list firmware entries of a system (osism/python-osism#2950)
+- Add the SONIC_BGP_MAX_PATHS setting to configure the conductor-wide default for max_ebgp_paths and max_ibgp_paths in SONiC BGP configuration (osism/python-osism#2947)
+- Allow overriding the mgmt gateway of SONiC switches via `_segment_mgmt_gateway_ipv4` in NetBox config context (osism/python-osism#2948)
+- Add redfish-interop-validator dependency and vendor the OpenStack Ironic Redfish interoperability profile for upcoming profile validation support (osism/python-osism#2951)
+- Add `osism manage redfish validate` command to validate a bare-metal node's Redfish service against Ironic's `OpenStackIronicProfile` interoperability profile, with `--full` scope and `--format json` support (osism/python-osism#2951)
+
+### Changed
+- Extend `osism report lldp` into a cabling check that compares live LLDP neighbours against the cabling documented in NetBox, with filtering, strict mode and table/CSV/JSON output (osism/python-osism#2881)
+- Resolve BGP multipath limits (max_ebgp_paths/max_ibgp_paths) of the SONiC default VRF per device instead of a fixed value of 2 (osism/python-osism#2947)
+- Extract Redfish access resolution into a reusable helper function (osism/python-osism#2951)
+
+### Fixed
+- Remove the git metadata of openstack-simple-stress from the container image by correcting the cleanup path (osism/python-osism#2946)
+- Install all Python packages in the container image in a single resolution and fail the build if it violates python-osism's own version pins (osism/python-osism#2946)
+- Forward global options (`--debug`, `--help`, `--version`, `--log-file`) to the OpenStack CLI after a leading `--` in `osism openstack`, since cliff's app-level parser previously consumed them before they could reach the wrapper (osism/python-osism#2964)
+- Skip a vault-encrypted `secure.yml`/`secure.yaml` fallback in the CLI instead of handing it to openstacksdk, and report the missing `os_password_<cloud>` setting instead (osism/python-osism#2963)
+
+### Dependencies
+- @types/node 24.19.2 → 24.19.4 (osism/python-osism#2954)
+- @types/react 19.3.0 → 19.3.3 (osism/python-osism#2941, osism/python-osism#2944)
+- autoprefixer 10.7.0 → 10.7.1 (osism/python-osism#2961)
+- boto3 1.44.7 → 1.44.12 (osism/python-osism#2955)
+- eslint 10.15.0 → 10.16.0 (osism/python-osism#2959)
+- httpx 0.28.1 → 0.29.0 (osism/python-osism#2953)
+- jc 1.26.2 → 1.26.3 (osism/python-osism#2966)
+- keystoneauth1 5.19.0 → 5.20.0 (osism/python-osism#2952)
+- lucide-react 1.79.0 → 1.84.0 (osism/python-osism#2942, osism/python-osism#2949, osism/python-osism#2957, osism/python-osism#2962, osism/python-osism#2967)
+- openstacksdk 4.22.0 → 4.26.0 (osism/python-osism#2917, osism/python-osism#2943)
+- postcss 8.5.33 → 8.5.34 (osism/python-osism#2958)
+- python-cloudkittyclient 6.2.0 → 6.3.0 (osism/python-osism#2960)
+- python-glanceclient 4.13.0 → 4.14.0 (osism/python-osism#2940)
+- python-openstackclient 10.5.0 → 10.6.0 (osism/python-osism#2945)
+- typer 0.29.2 → 0.29.3 (osism/python-osism#2956)
+- uvicorn 0.54.0 → 0.55.0 (osism/python-osism#2965)
+
+## [v0.20261127.0] - 2026-11-27
+
+### Added
+- Add `--details` option to `osism baremetal list` to show state since, target state, automated clean, maintenance reason, and last error (osism/python-osism#2886)
+- Add support for a first_boot context on NetBox devices that overrides first-boot play variables without changing other plays (osism/python-osism#2928)
+- Add the ceph-keys validator to run validate-ceph-keys via osism-ansible (osism/python-osism#2929)
+- Add run_remote helper for running non-interactive SSH commands against remote hosts (osism/python-osism@5850b39b)
+- Add the osism.utils.hardware package with MAC address normalization and natural sort helpers for hardware reports (osism/python-osism@55601de0)
+- Add NetBox-based device selection for hardware reports, supporting site, role, rack, tag and other filters alongside shell-style name patterns to target nodes and SONiC switches (osism/python-osism@8cee6223)
+- Add parallel SSH collection framework with Linux and SONiC hardware collectors for gathering raw device data (osism/python-osism@d6094657)
+- Add parsers for collected port and LLDP data from Linux and SONiC devices (osism/python-osism@aed07caa)
+- Add matching of live switch and node ports to NetBox interfaces, using port-config, alias, name, MAC and LLDP neighbor comparison (osism/python-osism@70192285)
+- Add table, CSV and JSON rendering for hardware reports with selectable columns and file output (osism/python-osism#2879)
+- Add a Redfish manager clock reader to the conductor and the `osism manage redfish clock` command to compare manager clocks against the conductor clock (osism/python-osism#2930)
+- Collect transceiver, NIC and platform data on devices via the Linux and SONiC hardware collectors (osism/python-osism@56eb47ee)
+- Parse transceiver, NIC and platform data for hardware reports (osism/python-osism@8351cabd)
+- Add `report transceiver` command to report transceivers and NIC hardware of nodes and SONiC switches, selected via NetBox filters or name patterns, with table, CSV and JSON output (osism/python-osism#2880)
+
+### Changed
+- Make the SONiC interface name mapping helper public for reuse outside the conductor package (osism/python-osism@12bad459)
+- Warn when the first-boot play for a baremetal node installs no operator SSH key, since the node is then reachable after deployment only through credentials built into the image (osism/python-osism#2934)
+
+### Fixed
+- Fix "manageable" provision state choice in `osism baremetal list` (osism/python-osism#2886)
+- Abort baremetal node sync when Ansible Vault secrets cannot be decrypted, preventing BMC credentials from being silently replaced with default values (osism/python-osism#2898)
+- Mask secret values in the baremetal node update output during ironic sync (osism/python-osism#2903)
+- Fix a KeyError in baremetal node sync for drivers without mapped credentials, such as fake-hardware (osism/python-osism#2903)
+- Read cached Ansible facts under both the legacy and ansible-core 2.19+ key schemas, fixing stale or missing data in `osism get facts`, `osism dump facts`, `osism get states`, the inventory facts API, the RabbitMQ node address lookup, `osism reset facts`, and the `osism apply` freshness check (osism/python-osism#2894)
+
+### Dependencies
+- autoprefixer 10.6.2 → 10.7.0 (osism/python-osism#2921)
+- axios 1.21.0 → 1.21.1 (osism/python-osism#2887)
+- boto3 1.43.125 → 1.44.7 (osism/python-osism#2897, osism/python-osism#2922)
+- community.docker 5.4.0 → 5.4.1 (osism/python-osism#2937)
+- deepdiff 9.1.0 → 9.2.1 (osism/python-osism#2910)
+- eslint 10.14.0 → 10.15.0 (osism/python-osism#2900)
+- fakeredis 2.40.0 → 2.41.0 (osism/python-osism#2936)
+- fastapi 0.162.0 → 0.165.0 (osism/python-osism#2896, osism/python-osism#2924)
+- keystoneauth1 5.18.1 → 5.19.0 (osism/python-osism#2919)
+- kubernetes 37.0.1 → 37.0.3 (osism/python-osism#2866)
+- loguru 0.7.3 → 0.8.0 (osism/python-osism#2893)
+- lucide-react 1.70.0 → 1.79.0 (osism/python-osism#2889, osism/python-osism#2891, osism/python-osism#2902, osism/python-osism#2906, osism/python-osism#2908, osism/python-osism#2916, osism/python-osism#2925, osism/python-osism#2933, osism/python-osism#2938)
+- netbox.netbox 3.23.1 → 3.24.0 (osism/python-osism#2890)
+- next 16.4.5 → 16.4.6 (osism/python-osism#2888)
+- postcss 8.5.32 → 8.5.33 (osism/python-osism#2901)
+- pymysql 1.2.3 → 1.2.4 (osism/python-osism#2885)
+- pytest-asyncio 1.4.1.post1 → 1.5.0 (osism/python-osism#2895)
+- python-designateclient 7.0.0 → 7.1.0 (osism/python-osism#2911)
+- python-ironicclient 6.3.0 → 6.4.0 (osism/python-osism#2912)
+- python-manilaclient 6.3.0 → 6.4.0 (osism/python-osism#2918)
+- python-masakariclient 8.9.0 → 8.10.0 (osism/python-osism#2913)
+- python-mistralclient 6.3.0 → 6.4.0 (osism/python-osism#2914)
+- python-neutronclient 14.0.0 → 14.1.0 (osism/python-osism#2915)
+- python-watcherclient 4.11.0 → 4.12.0 (osism/python-osism#2909)
+- pyyaml 6.0.3 → 6.0.4 (osism/python-osism#2927)
+- sqlmodel 0.0.48 → 0.0.50 (osism/python-osism#2892, osism/python-osism#2899)
+- tailwind-merge 3.7.0 → 3.7.1 (osism/python-osism#2923)
+- @tanstack/react-query 5.107.1 → 5.108.4 (osism/python-osism#2905, osism/python-osism#2907, osism/python-osism#2920, osism/python-osism#2932, osism/python-osism#2935)
+- watchdog 7.1.0 → 7.1.1 (osism/python-osism#2931)
+
 ## [v0.20261111.1] - 2026-11-11
 
 ### Dependencies
