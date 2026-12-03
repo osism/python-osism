@@ -15,10 +15,14 @@ app.config_from_object(Config)
 
 @app.on_after_configure.connect
 def setup_periodic_tasks(sender, **kwargs):
-    lock = utils.create_redlock(
-        key="lock_osism_tasks_reconciler_setup_periodic_tasks",
-    )
-    if settings.INVENTORY_RECONCILER_SCHEDULE > 0 and lock.acquire(timeout=10):
+    # Runs in every process that configures this app -- beat, the worker, and
+    # every CLI or API process sending a task -- and only fills that process's
+    # own in-memory schedule. Only beat acts on it, and `osism service beat`
+    # runs one beat per task module, so nothing here needs to coordinate with
+    # other processes. Do not put a Redis lock here: one held by any other
+    # process made a beat started within its lifetime come up without the
+    # task, and made every sender wait for it.
+    if settings.INVENTORY_RECONCILER_SCHEDULE > 0:
         sender.add_periodic_task(
             settings.INVENTORY_RECONCILER_SCHEDULE, run_on_change.s(), expires=10
         )

@@ -17,6 +17,7 @@ functions and are called directly.
 """
 
 import io
+import itertools
 import os
 import subprocess
 from unittest.mock import call
@@ -78,24 +79,14 @@ APP_VARIANTS = [
 ]
 
 # The two real ``setup_periodic_tasks`` receivers (ansible + reconciler) share
-# a structure: read a schedule setting, create a Redlock under a fixed key, and
-# -- when both the schedule is positive and the lock is acquired -- register a
-# periodic task. Each variant carries the schedule setting name, the lock key
-# and the attribute name of the task scheduled via its ``.s()`` signature.
+# a structure: read a schedule setting and, when it is positive, register a
+# periodic task on the app that configured. Each variant carries the schedule
+# setting name and the attribute name of the task scheduled via its ``.s()``
+# signature.
 PERIODIC_VARIANTS = [
+    pytest.param(ansible, "GATHER_FACTS_SCHEDULE", "gather_facts", id="ansible"),
     pytest.param(
-        ansible,
-        "GATHER_FACTS_SCHEDULE",
-        "lock_osism_tasks_ansible_setup_periodic_tasks",
-        "gather_facts",
-        id="ansible",
-    ),
-    pytest.param(
-        reconciler,
-        "INVENTORY_RECONCILER_SCHEDULE",
-        "lock_osism_tasks_reconciler_setup_periodic_tasks",
-        "run_on_change",
-        id="reconciler",
+        reconciler, "INVENTORY_RECONCILER_SCHEDULE", "run_on_change", id="reconciler"
     ),
 ]
 
@@ -143,60 +134,67 @@ def test_tasks_registered_under_explicit_names(module, pattern, queue, task_name
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "module, schedule_attr, lock_key, scheduled", PERIODIC_VARIANTS
-)
-def test_setup_periodic_tasks_schedules_when_lock_acquired(
-    mocker, module, schedule_attr, lock_key, scheduled
+@pytest.mark.parametrize("module, schedule_attr, scheduled", PERIODIC_VARIANTS)
+def test_setup_periodic_tasks_schedules_without_redis(
+    mocker, module, schedule_attr, scheduled
 ):
-    """Positive schedule + acquired lock registers the periodic task once."""
+    """A positive schedule registers the periodic task without touching Redis.
+
+    The receiver runs in every process that configures the app -- beat, the
+    workers, every CLI or API process that sends a task. Only beat acts on
+    the registration, so the receiver must not depend on Redis state shared
+    with the other processes: a Redis lock held by any of them made a beat
+    started within the lock's lifetime come up without the task, and made
+    every sender wait for the lock.
+    """
     mocker.patch.object(module.settings, schedule_attr, 123.0)
-    lock = mocker.MagicMock()
-    lock.acquire.return_value = True
-    create = mocker.patch.object(module.utils, "create_redlock", return_value=lock)
+    create = mocker.patch.object(
+        module.utils, "create_redlock", side_effect=AssertionError("Redis touched")
+    )
+    init_redis = mocker.patch.object(
+        module.utils, "_init_redis", side_effect=AssertionError("Redis touched")
+    )
     sender = mocker.MagicMock()
 
     module.setup_periodic_tasks(sender)
 
-    create.assert_called_once_with(key=lock_key)
-    lock.acquire.assert_called_once_with(timeout=10)
+    create.assert_not_called()
+    init_redis.assert_not_called()
     sender.add_periodic_task.assert_called_once_with(
         123.0, getattr(module, scheduled).s(), expires=10
     )
 
 
-@pytest.mark.parametrize(
-    "module, schedule_attr, lock_key, scheduled", PERIODIC_VARIANTS
-)
-def test_setup_periodic_tasks_skips_when_schedule_disabled(
-    mocker, module, schedule_attr, lock_key, scheduled
+@pytest.mark.parametrize("module, schedule_attr, scheduled", PERIODIC_VARIANTS)
+def test_setup_periodic_tasks_registers_in_every_configuring_process(
+    mocker, module, schedule_attr, scheduled
 ):
-    """A schedule of ``0`` short-circuits before acquiring the lock."""
-    mocker.patch.object(module.settings, schedule_attr, 0)
-    lock = mocker.MagicMock()
-    create = mocker.patch.object(module.utils, "create_redlock", return_value=lock)
-    sender = mocker.MagicMock()
+    """Each process registers on its own app, however many came before it.
 
-    module.setup_periodic_tasks(sender)
-
-    # The lock is still created, but the short-circuit ``and`` means it is
-    # never acquired and nothing is scheduled.
-    create.assert_called_once_with(key=lock_key)
-    lock.acquire.assert_not_called()
-    sender.add_periodic_task.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "module, schedule_attr, lock_key, scheduled", PERIODIC_VARIANTS
-)
-def test_setup_periodic_tasks_skips_when_lock_not_acquired(
-    mocker, module, schedule_attr, lock_key, scheduled
-):
-    """A positive schedule but an unacquired lock schedules nothing."""
+    Simulates a sender configuring first and beat configuring after it, with
+    any Redis lock behaving as one shared lock: the first caller gets it,
+    every later one does not. Beat must still register.
+    """
     mocker.patch.object(module.settings, schedule_attr, 123.0)
-    lock = mocker.MagicMock()
-    lock.acquire.return_value = False
-    mocker.patch.object(module.utils, "create_redlock", return_value=lock)
+    shared_lock = mocker.MagicMock()
+    shared_lock.acquire.side_effect = itertools.chain([True], itertools.repeat(False))
+    mocker.patch.object(module.utils, "create_redlock", return_value=shared_lock)
+    first_process, beat = mocker.MagicMock(), mocker.MagicMock()
+
+    module.setup_periodic_tasks(first_process)
+    module.setup_periodic_tasks(beat)
+
+    beat.add_periodic_task.assert_called_once_with(
+        123.0, getattr(module, scheduled).s(), expires=10
+    )
+
+
+@pytest.mark.parametrize("module, schedule_attr, scheduled", PERIODIC_VARIANTS)
+def test_setup_periodic_tasks_skips_when_schedule_disabled(
+    mocker, module, schedule_attr, scheduled
+):
+    """A schedule of ``0`` registers nothing."""
+    mocker.patch.object(module.settings, schedule_attr, 0)
     sender = mocker.MagicMock()
 
     module.setup_periodic_tasks(sender)
