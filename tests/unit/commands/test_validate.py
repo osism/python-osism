@@ -231,7 +231,6 @@ def test_scs_builds_command_and_passes_returncode_through():
     assert command[-1] == "scs-compatible-iaas.yaml"
     assert kwargs["cwd"] == "/scs-tests/"
     assert kwargs["check"] is False
-    assert kwargs["env"]["OS_CLIENT_CONFIG_FILE"] == "/tmp/clouds.yaml"
 
     mocks.cleanup.assert_called_once_with(["/tmp/f1"], "/orig")
     assert mocks.result == 7
@@ -270,3 +269,11 @@ def test_scs_returns_one_on_unexpected_subprocess_error():
 
     assert mocks.result == 1
     mocks.cleanup.assert_called_once_with(["/tmp/f1"], "/orig")
+
+
+@pytest.mark.parametrize("clouds", ["/tmp/clouds.yml", "/tmp/clouds.yaml"])
+def test_scs_passes_the_config_the_helper_wrote(clouds):
+    mocks = _run_scs([], setup=("pw", [clouds, "/tmp/secure.yml"], "/orig", True))
+    env = mocks.run.call_args.kwargs["env"]
+    assert env["OS_CLIENT_CONFIG_FILE"] == clouds
+    assert env["OS_CLIENT_SECURE_FILE"] == "/tmp/secure.yml"
