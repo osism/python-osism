@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import os
 import subprocess
 
 from cliff.command import Command
@@ -74,7 +75,10 @@ class Run(Command):
         return parser
 
     def take_action(self, parsed_args):
-        from osism.tasks.openstack import get_cloud_helpers
+        from osism.tasks.openstack import (
+            prepare_cloud_environment,
+            release_cloud_environment,
+        )
 
         # The cloud profile is selected with --cloud; injecting it as
         # --os-cloud as well would be ambiguous and order-dependent. This is a
@@ -91,15 +95,9 @@ class Run(Command):
             )
             return 1
 
-        setup_cloud_environment, _, cleanup_cloud_environment = get_cloud_helpers()
-
-        _, temp_files, original_cwd, success = setup_cloud_environment(
-            parsed_args.cloud
-        )
-        # setup_cloud_environment may have copied temp files and/or changed the
-        # working directory before failing, so always clean up once it ran.
+        cloud_env = prepare_cloud_environment(parsed_args.cloud)
         try:
-            if not success:
+            if not cloud_env.ok:
                 logger.error(
                     f"Failed to set up cloud environment for '{parsed_args.cloud}'"
                 )
@@ -129,8 +127,14 @@ class Run(Command):
                 # No shell=True and command is a list, so the passed-through
                 # arguments are exec'd directly without shell interpretation;
                 # this is an intentional, transparent CLI passthrough.
+                # The generated client config reaches the CLI through
+                # OS_CLIENT_CONFIG_FILE/OS_CLIENT_SECURE_FILE; the working
+                # directory stays the caller's, so relative paths (e.g.
+                # 'image save --file x.raw') resolve where the user expects.
                 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                result = subprocess.run(command, check=False)
+                result = subprocess.run(
+                    command, env={**os.environ, **cloud_env.env}, check=False
+                )
                 return result.returncode
             except FileNotFoundError:
                 logger.error(
@@ -139,4 +143,4 @@ class Run(Command):
                 )
                 return 1
         finally:
-            cleanup_cloud_environment(temp_files, original_cwd)
+            release_cloud_environment(cloud_env)

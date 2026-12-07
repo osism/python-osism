@@ -158,18 +158,17 @@ class Scs(Command):
 
     def take_action(self, parsed_args):
         from osism.tasks.openstack import (
-            cleanup_cloud_environment,
-            cloud_config_env,
-            setup_cloud_environment,
+            prepare_cloud_environment,
+            release_cloud_environment,
         )
 
         cloud = parsed_args.cloud
 
-        password, temp_files, original_cwd, success = setup_cloud_environment(cloud)
-        if not success:
-            return 1
-
+        cloud_env = prepare_cloud_environment(cloud)
         try:
+            if not cloud_env.ok:
+                return 1
+
             command = [
                 "python3",
                 "/scs-tests/scs-compliance-check.py",
@@ -194,8 +193,7 @@ class Scs(Command):
 
             command.append("scs-compatible-iaas.yaml")
 
-            env = os.environ.copy()
-            env.update(cloud_config_env(temp_files))
+            env = {**os.environ, **cloud_env.env}
 
             logger.debug(
                 f"Executing SCS compliance check with command: {' '.join(command)}"
@@ -215,4 +213,4 @@ class Scs(Command):
                 logger.error(f"Error executing SCS compliance check: {e}")
                 return 1
         finally:
-            cleanup_cloud_environment(temp_files, original_cwd)
+            release_cloud_environment(cloud_env)

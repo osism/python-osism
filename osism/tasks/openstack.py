@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import dataclass, field
+import enum
 from celery import Celery
 import os
 import re
@@ -14,6 +16,11 @@ from osism.tasks.conductor.utils import load_yaml_file
 
 app = Celery("openstack")
 app.config_from_object(Config)
+
+OPENSTACK_CONFIG_DIR = "/etc/openstack"
+SECRETS_FILE = "/opt/configuration/environments/openstack/secrets.yml"
+# Generated client configs hold a password: keep them in memory, not on disk
+CLOUD_ENV_DIR = "/dev/shm"
 
 
 @app.on_after_configure.connect
@@ -465,7 +472,7 @@ def get_cloud_password(cloud):
         logger.warning("No cloud parameter provided for password lookup")
         return None
 
-    secrets_path = "/opt/configuration/environments/openstack/secrets.yml"
+    secrets_path = SECRETS_FILE
     # Replace hyphens with underscores for password key (admin-system -> admin_system)
     cloud_normalized = cloud.replace("-", "_")
     password_key = f"os_password_{cloud_normalized}"
@@ -512,10 +519,41 @@ def get_cloud_password(cloud):
         return None
 
 
-SECURE_FILES = {
-    "/etc/openstack/secure.yml": "/tmp/secure.yml",
-    "/etc/openstack/secure.yaml": "/tmp/secure.yaml",
-}
+SECURE_FILES = (
+    f"{OPENSTACK_CONFIG_DIR}/secure.yml",
+    f"{OPENSTACK_CONFIG_DIR}/secure.yaml",
+)
+
+# The variables openstacksdk reads to locate clouds.yaml and secure.yaml; they
+# take precedence over its search path (working directory, ~/.config/openstack,
+# /etc/openstack).
+CLOUD_ENV_VARS = ("OS_CLIENT_CONFIG_FILE", "OS_CLIENT_SECURE_FILE")
+
+
+class CloudSetup(enum.Enum):
+    READY = "ready"
+    ERROR = "error"
+
+
+@dataclass
+class CloudEnvironment:
+    """The client configuration prepared for one call against one cloud.
+
+    ``env`` holds the ``OS_CLIENT_*_FILE`` variables to hand to a subprocess
+    (or, through the compatibility shim, to the process); ``tmpdir`` is the
+    private directory holding generated files, removed by
+    ``release_cloud_environment``. ``saved_environ`` is used only by the shim.
+    """
+
+    status: CloudSetup
+    password: str | None = None
+    env: dict[str, str] = field(default_factory=dict)
+    tmpdir: str | None = None
+    saved_environ: dict[str, str | None] | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status is CloudSetup.READY
 
 
 def _is_vault_encrypted(path):
@@ -538,178 +576,181 @@ def find_secure_file():
         if _is_vault_encrypted(path):
             logger.warning(
                 f"Ignoring {path}: it is vault-encrypted and cannot be read. "
-                "Use os_password_<cloud> in "
-                "/opt/configuration/environments/openstack/secrets.yml instead"
+                f"Use os_password_<cloud> in {SECRETS_FILE} instead"
             )
             continue
         return path
     return None
 
 
+def _find_clouds_file():
+    for name in ("clouds.yaml", "clouds.yml"):
+        path = os.path.join(OPENSTACK_CONFIG_DIR, name)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _write_private_yaml(path, data):
+    """Write ``data`` to a new file only the current user can read."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        yaml.safe_dump(data, f)
+
+
 def get_cloud_helpers():
     return setup_cloud_environment, get_openstack_connection, cleanup_cloud_environment
 
 
-def setup_cloud_environment(cloud):
+def prepare_cloud_environment(cloud: str) -> CloudEnvironment:
     """
-    Set up cloud configuration environment for OpenStack commands.
+    Prepare the OpenStack client configuration for one call.
 
-    Loads the password for the specified cloud profile. First tries to load
-    from secrets.yml using os_password_<cloud> pattern. Falls back to using
-    /etc/openstack/secure.yml if it exists (backward compatibility).
+    Loads the password for the cloud profile from secrets.yml
+    (os_password_<cloud>). With a password and a clouds.yaml, a copy of
+    clouds.yaml with the password injected and an empty secure.yaml (so a
+    stale or encrypted secure.yml is not read) are written into a private
+    directory under CLOUD_ENV_DIR. Without a password, a plain-text
+    secure.yml/secure.yaml in the config directory is used as it is
+    (backward compatibility).
+
+    Nothing process-global is changed: the result's ``env`` names the files
+    for the caller to pass to a subprocess. Every result, successful or not,
+    is to be handed to ``release_cloud_environment``.
 
     Args:
         cloud (str): The cloud profile name
 
     Returns:
-        tuple: (password, temp_files_to_cleanup, original_cwd, success)
-               - password: for direct SDK usage, or None if using secure.yml fallback
-               - temp_files_to_cleanup: list of temp files to clean up
-               - original_cwd: original working directory
-               - success: whether setup succeeded
+        CloudEnvironment: status, password (for direct SDK use), env, tmpdir
     """
-    temp_files_to_cleanup = []
-    original_cwd = os.getcwd()
-
     if not cloud:
         logger.warning("No cloud parameter provided, skipping cloud configuration")
-        return None, temp_files_to_cleanup, original_cwd, False
+        return CloudEnvironment(CloudSetup.ERROR)
 
-    # Try new approach: load password from secrets.yml
     password = get_cloud_password(cloud)
+    src_clouds = _find_clouds_file()
 
-    # Fallback: check if /etc/openstack/secure.yml exists (backward compatibility)
     if not password:
         src_secure = find_secure_file()
         if src_secure is None:
             cloud_normalized = cloud.replace("-", "_")
             logger.error(
                 f"No credentials found for cloud '{cloud}'. "
-                f"Set 'os_password_{cloud_normalized}' in "
-                "/opt/configuration/environments/openstack/secrets.yml"
+                f"Set 'os_password_{cloud_normalized}' in {SECRETS_FILE}"
             )
-            return None, temp_files_to_cleanup, original_cwd, False
-        dst_secure = SECURE_FILES[src_secure]
+            return CloudEnvironment(CloudSetup.ERROR)
 
-        logger.debug(
-            f"Using /opt/configuration/environments/openstack/secure.yml for cloud '{cloud}'"
-        )
+        logger.debug(f"Using {src_secure} for cloud '{cloud}'")
+        env = {"OS_CLIENT_SECURE_FILE": src_secure}
+        if src_clouds is not None:
+            env["OS_CLIENT_CONFIG_FILE"] = src_clouds
+        return CloudEnvironment(CloudSetup.READY, env=env)
 
-        # Copy clouds.yaml and secure.yml to /tmp for subprocess-based commands
-        try:
-            # Copy clouds.yaml
-            if os.path.exists("/etc/openstack/clouds.yaml"):
-                shutil.copy2("/etc/openstack/clouds.yaml", "/tmp/clouds.yaml")
-                temp_files_to_cleanup.append("/tmp/clouds.yaml")
-            elif os.path.exists("/etc/openstack/clouds.yml"):
-                shutil.copy2("/etc/openstack/clouds.yml", "/tmp/clouds.yml")
-                temp_files_to_cleanup.append("/tmp/clouds.yml")
+    if src_clouds is None:
+        # Still return the password for direct SDK usage
+        logger.debug(f"No clouds.yaml found, but password loaded for '{cloud}'")
+        return CloudEnvironment(CloudSetup.READY, password=password)
 
-            # Copy secure.yml
-            shutil.copy2(src_secure, dst_secure)
-            temp_files_to_cleanup.append(dst_secure)
-
-            # Change working directory to /tmp so subprocesses find the config
-            os.chdir("/tmp")
-
-            return None, temp_files_to_cleanup, original_cwd, True
-        except Exception as exc:
-            logger.error(f"Failed to copy config files to /tmp: {exc}")
-            return None, temp_files_to_cleanup, original_cwd, False
-
-    # Password found - create temp config for subprocess-based commands
+    tmpdir = None
     try:
-        # Determine the clouds config file
-        if os.path.exists("/etc/openstack/clouds.yaml"):
-            src_clouds = "/etc/openstack/clouds.yaml"
-            dst_clouds = "/tmp/clouds.yaml"
-        elif os.path.exists("/etc/openstack/clouds.yml"):
-            src_clouds = "/etc/openstack/clouds.yml"
-            dst_clouds = "/tmp/clouds.yml"
-        else:
-            # No clouds.yaml found - still return password for direct SDK usage
-            logger.debug(f"No clouds.yaml found, but password loaded for '{cloud}'")
-            return password, temp_files_to_cleanup, original_cwd, True
-
-        # Load the clouds config
         with open(src_clouds, "r") as f:
             clouds_config = yaml.safe_load(f)
 
-        # Inject the password into the cloud profile
-        if "clouds" in clouds_config and cloud in clouds_config["clouds"]:
-            if "auth" not in clouds_config["clouds"][cloud]:
-                clouds_config["clouds"][cloud]["auth"] = {}
-            clouds_config["clouds"][cloud]["auth"]["password"] = password
-        else:
+        clouds = (
+            clouds_config.get("clouds") if isinstance(clouds_config, dict) else None
+        )
+        if not isinstance(clouds, dict) or cloud not in clouds:
             logger.warning(f"Cloud profile '{cloud}' not found in clouds config")
-            return None, temp_files_to_cleanup, original_cwd, False
+            return CloudEnvironment(CloudSetup.ERROR)
 
-        # Write the combined config to /tmp for subprocess-based commands
-        with open(dst_clouds, "w") as f:
-            yaml.dump(clouds_config, f)
-        temp_files_to_cleanup.append(dst_clouds)
+        profile = clouds[cloud] or {}
+        clouds[cloud] = profile
+        if not profile.get("auth"):
+            profile["auth"] = {}
+        profile["auth"]["password"] = password
 
-        # Create an empty secure.yml in /tmp to prevent SDK from reading
-        # /etc/openstack/secure.yml which might have a different (wrong) password
-        dst_secure = "/tmp/secure.yml"
-        with open(dst_secure, "w") as f:
-            yaml.dump({}, f)
-        temp_files_to_cleanup.append(dst_secure)
-
-        # Change working directory to /tmp so subprocesses find the config
-        os.chdir("/tmp")
-
-        logger.debug(f"Successfully set up cloud environment for '{cloud}'")
-        return password, temp_files_to_cleanup, original_cwd, True
-
+        # mkdtemp creates the directory with mode 0700 and a unique name, so
+        # concurrent calls never share or overwrite each other's files
+        tmpdir = tempfile.mkdtemp(prefix="osism-openstack-", dir=CLOUD_ENV_DIR)
+        dst_clouds = os.path.join(tmpdir, "clouds.yaml")
+        dst_secure = os.path.join(tmpdir, "secure.yaml")
+        _write_private_yaml(dst_clouds, clouds_config)
+        # An empty secure.yaml keeps the SDK from reading
+        # /etc/openstack/secure.yml, which may hold a different password
+        _write_private_yaml(dst_secure, {})
     except Exception as exc:
         logger.error(f"Failed to set up cloud environment for '{cloud}': {exc}")
-        return None, temp_files_to_cleanup, original_cwd, False
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        return CloudEnvironment(CloudSetup.ERROR)
+
+    logger.debug(f"Successfully set up cloud environment for '{cloud}'")
+    return CloudEnvironment(
+        CloudSetup.READY,
+        password=password,
+        env={"OS_CLIENT_CONFIG_FILE": dst_clouds, "OS_CLIENT_SECURE_FILE": dst_secure},
+        tmpdir=tmpdir,
+    )
 
 
-def cloud_config_env(temp_files):
-    """Map the files written by setup_cloud_environment to the environment
-    variables openstacksdk reads for them.
+def release_cloud_environment(cloud_env: CloudEnvironment) -> None:
+    """Remove the files generated for ``cloud_env``; safe to call repeatedly."""
+    if cloud_env.tmpdir is not None:
+        shutil.rmtree(cloud_env.tmpdir, ignore_errors=True)
+
+
+def setup_cloud_environment(cloud):
+    """
+    Compatibility shim for in-process (openstacksdk) callers.
+
+    Prepares the cloud environment and, on success, applies its ``env`` to
+    ``os.environ`` so that ``openstack.connect`` finds the generated config.
+    On failure the environment is released right away, as callers return
+    without calling ``cleanup_cloud_environment``.
 
     Args:
-        temp_files (list): Paths returned by setup_cloud_environment
+        cloud (str): The cloud profile name
 
     Returns:
-        dict: OS_CLIENT_CONFIG_FILE and/or OS_CLIENT_SECURE_FILE, for the
-        kinds present in temp_files
+        tuple: (password, temp_files_to_cleanup, original_cwd, success)
+               - password: for direct SDK usage, or None
+               - temp_files_to_cleanup: the CloudEnvironment, for
+                 cleanup_cloud_environment
+               - original_cwd: the working directory (it is not changed)
+               - success: whether setup succeeded
     """
-    env = {}
-    for path in temp_files:
-        name = os.path.basename(path)
-        if name in ("clouds.yml", "clouds.yaml"):
-            env["OS_CLIENT_CONFIG_FILE"] = path
-        elif name in ("secure.yml", "secure.yaml"):
-            env["OS_CLIENT_SECURE_FILE"] = path
-    return env
+    cloud_env = prepare_cloud_environment(cloud)
+    if not cloud_env.ok:
+        release_cloud_environment(cloud_env)
+        return None, [], os.getcwd(), False
+
+    cloud_env.saved_environ = {name: os.environ.get(name) for name in CLOUD_ENV_VARS}
+    os.environ.update(cloud_env.env)
+    return cloud_env.password, [cloud_env], os.getcwd(), True
 
 
 def cleanup_cloud_environment(temp_files_to_cleanup, original_cwd):
     """
-    Clean up temporary files and restore working directory.
+    Undo ``setup_cloud_environment``: restore the ``OS_CLIENT_*_FILE``
+    variables and release every CloudEnvironment in the list.
 
     Args:
-        temp_files_to_cleanup (list): List of temporary files to remove
-        original_cwd (str): Original working directory to restore
+        temp_files_to_cleanup (list): As returned by setup_cloud_environment;
+            anything that is not a CloudEnvironment is ignored
+        original_cwd (str): Unused; the working directory is never changed
     """
-    # Restore working directory
-    try:
-        os.chdir(original_cwd)
-    except Exception as exc:
-        logger.warning(f"Could not restore original working directory: {exc}")
-
-    # Clean up temporary files
-    for temp_file in temp_files_to_cleanup:
-        try:
-            if os.path.exists(temp_file):
-                os.remove(temp_file)
-                logger.debug(f"Cleaned up temporary file: {temp_file}")
-        except Exception as exc:
-            logger.warning(f"Could not remove temporary file {temp_file}: {exc}")
+    for cloud_env in temp_files_to_cleanup:
+        if not isinstance(cloud_env, CloudEnvironment):
+            continue
+        if cloud_env.saved_environ is not None:
+            for name, value in cloud_env.saved_environ.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+            cloud_env.saved_environ = None
+        release_cloud_environment(cloud_env)
 
 
 def get_openstack_connection(cloud, password=None):
@@ -820,12 +861,10 @@ def run_openstack_command_with_cloud(
     Returns:
         int: Command return code
     """
-    password, temp_files_to_cleanup, original_cwd, cloud_setup_success = (
-        setup_cloud_environment(cloud)
-    )
+    cloud_env = prepare_cloud_environment(cloud)
 
     try:
-        if not cloud_setup_success:
+        if not cloud_env.ok:
             logger.error(
                 "Aborting command execution: cloud environment setup failed "
                 f"for cloud '{cloud}'"
@@ -835,7 +874,7 @@ def run_openstack_command_with_cloud(
         return run_command(
             request_id,
             command,
-            {},
+            cloud_env.env,
             *arguments,
             publish=publish,
             locking=locking,
@@ -843,7 +882,7 @@ def run_openstack_command_with_cloud(
             ignore_env=True,
         )
     finally:
-        cleanup_cloud_environment(temp_files_to_cleanup, original_cwd)
+        release_cloud_environment(cloud_env)
 
 
 @app.task(bind=True, name="osism.tasks.openstack.image_manager")
@@ -863,12 +902,10 @@ def image_manager(
 
     if configs:
         # For configs case, we need to handle image directory setup and cloud configuration
-        password, temp_files_to_cleanup, original_cwd, cloud_setup_success = (
-            setup_cloud_environment(cloud)
-        )
+        cloud_env = prepare_cloud_environment(cloud)
 
         try:
-            if not cloud_setup_success:
+            if not cloud_env.ok:
                 logger.error(
                     "Aborting command execution: cloud environment setup failed "
                     f"for cloud '{cloud}'"
@@ -898,7 +935,7 @@ def image_manager(
                 return run_command(
                     self.request.id,
                     command,
-                    {},
+                    cloud_env.env,
                     *sanitized_args,
                     publish=publish,
                     locking=locking,
@@ -906,7 +943,7 @@ def image_manager(
                     ignore_env=True,
                 )
         finally:
-            cleanup_cloud_environment(temp_files_to_cleanup, original_cwd)
+            release_cloud_environment(cloud_env)
     else:
         # Simple case - use the generalized helper
         return run_openstack_command_with_cloud(
@@ -961,39 +998,38 @@ def project_manager(
     # Prepend script path to arguments
     full_arguments = [script_path] + list(arguments)
 
-    # Setup cloud environment (changes to /tmp)
-    password, temp_files_to_cleanup, original_cwd, cloud_setup_success = (
-        setup_cloud_environment(cloud)
-    )
+    cloud_env = prepare_cloud_environment(cloud)
 
     try:
-        if not cloud_setup_success:
+        if not cloud_env.ok:
             logger.error(
                 "Aborting command execution: cloud environment setup failed "
                 f"for cloud '{cloud}'"
             )
             return 1
 
-        # Change to working directory required by openstack-project-manager
+        # Change to working directory required by openstack-project-manager;
+        # the worker's own working directory is restored afterwards
+        original_cwd = os.getcwd()
         os.chdir("/openstack-project-manager")
-
-        # The scripts import the openstack_project_manager package, which is
-        # not installed, so the checkout has to be on the module search path
-        return run_command(
-            self.request.id,
-            command,
-            {
-                "PYTHONPATH": "/openstack-project-manager",
-                **cloud_config_env(temp_files_to_cleanup),
-            },
-            *full_arguments,
-            publish=publish,
-            locking=locking,
-            auto_release_time=auto_release_time,
-            ignore_env=True,
-        )
+        try:
+            # The scripts import the openstack_project_manager package, which
+            # is not installed, so the checkout has to be on the module search
+            # path
+            return run_command(
+                self.request.id,
+                command,
+                {"PYTHONPATH": "/openstack-project-manager", **cloud_env.env},
+                *full_arguments,
+                publish=publish,
+                locking=locking,
+                auto_release_time=auto_release_time,
+                ignore_env=True,
+            )
+        finally:
+            os.chdir(original_cwd)
     finally:
-        cleanup_cloud_environment(temp_files_to_cleanup, original_cwd)
+        release_cloud_environment(cloud_env)
 
 
 @app.task(bind=True, name="osism.tasks.openstack.project_manager_sync")
@@ -1013,36 +1049,35 @@ def project_manager_sync(
     # Prepend script path to arguments
     full_arguments = [script_path] + list(arguments)
 
-    # Setup cloud environment (changes to /tmp)
-    password, temp_files_to_cleanup, original_cwd, cloud_setup_success = (
-        setup_cloud_environment(cloud)
-    )
+    cloud_env = prepare_cloud_environment(cloud)
 
     try:
-        if not cloud_setup_success:
+        if not cloud_env.ok:
             logger.error(
                 "Aborting command execution: cloud environment setup failed "
                 f"for cloud '{cloud}'"
             )
             return 1
 
-        # Change to working directory required by openstack-project-manager
+        # Change to working directory required by openstack-project-manager;
+        # the worker's own working directory is restored afterwards
+        original_cwd = os.getcwd()
         os.chdir("/openstack-project-manager")
-
-        # The scripts import the openstack_project_manager package, which is
-        # not installed, so the checkout has to be on the module search path
-        return run_command(
-            self.request.id,
-            command,
-            {
-                "PYTHONPATH": "/openstack-project-manager",
-                **cloud_config_env(temp_files_to_cleanup),
-            },
-            *full_arguments,
-            publish=publish,
-            locking=locking,
-            auto_release_time=auto_release_time,
-            ignore_env=True,
-        )
+        try:
+            # The scripts import the openstack_project_manager package, which
+            # is not installed, so the checkout has to be on the module search
+            # path
+            return run_command(
+                self.request.id,
+                command,
+                {"PYTHONPATH": "/openstack-project-manager", **cloud_env.env},
+                *full_arguments,
+                publish=publish,
+                locking=locking,
+                auto_release_time=auto_release_time,
+                ignore_env=True,
+            )
+        finally:
+            os.chdir(original_cwd)
     finally:
-        cleanup_cloud_environment(temp_files_to_cleanup, original_cwd)
+        release_cloud_environment(cloud_env)

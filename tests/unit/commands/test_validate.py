@@ -13,7 +13,8 @@ Covered here:
 - ``Run._handle_task``: rc passthrough when waiting and the log/script output
   modes when not waiting;
 - ``Scs.take_action``: compliance-check command construction, error handling,
-  and cloud environment cleanup on every post-setup path.
+  the generated client config in the subprocess environment, and the cloud
+  environment release on every path.
 """
 
 from types import SimpleNamespace
@@ -177,24 +178,43 @@ def test_handle_task_no_wait_script_format_prints_task_id(capsys):
     assert capsys.readouterr().out == "taskid1\n"
 
 
-def _run_scs(args, *, setup=("secret", ["/tmp/f1"], "/orig", True), run=None):
-    """Drive ``Scs.take_action`` with the cloud setup and subprocess mocked."""
+CLIENT_ENV = {
+    "OS_CLIENT_CONFIG_FILE": "/dev/shm/x/clouds.yaml",
+    "OS_CLIENT_SECURE_FILE": "/dev/shm/x/secure.yaml",
+}
+
+
+def _run_scs(args, *, ok=True, run=None):
+    """Drive ``Scs.take_action`` with the cloud environment and subprocess
+    mocked."""
+    from osism.tasks.openstack import CloudEnvironment, CloudSetup
+
     cmd, parsed_args = parse_args(validate.Scs, args)
 
     if run is None:
         run = {"return_value": MagicMock(returncode=0)}
+    if ok:
+        cloud_env = CloudEnvironment(
+            CloudSetup.READY, "pw", dict(CLIENT_ENV), "/dev/shm/x"
+        )
+    else:
+        cloud_env = CloudEnvironment(CloudSetup.ERROR)
 
     with patch(
-        "osism.tasks.openstack.setup_cloud_environment", return_value=setup
-    ) as mock_setup, patch(
-        "osism.tasks.openstack.cleanup_cloud_environment"
-    ) as mock_cleanup, patch(
+        "osism.tasks.openstack.prepare_cloud_environment", return_value=cloud_env
+    ) as mock_prepare, patch(
+        "osism.tasks.openstack.release_cloud_environment"
+    ) as mock_release, patch(
         "osism.commands.validate.subprocess.run", **run
     ) as mock_run:
         result = cmd.take_action(parsed_args)
 
     return SimpleNamespace(
-        result=result, setup=mock_setup, cleanup=mock_cleanup, run=mock_run
+        result=result,
+        prepare=mock_prepare,
+        release=mock_release,
+        run=mock_run,
+        cloud_env=cloud_env,
     )
 
 
@@ -207,11 +227,11 @@ def _contains_slice(command, expected):
 
 
 def test_scs_returns_one_when_cloud_setup_fails():
-    mocks = _run_scs([], setup=(None, [], "/orig", False))
+    mocks = _run_scs([], ok=False)
 
     assert mocks.result == 1
     mocks.run.assert_not_called()
-    mocks.cleanup.assert_not_called()
+    mocks.release.assert_called_once_with(mocks.cloud_env)
 
 
 def test_scs_builds_command_and_passes_returncode_through():
@@ -220,7 +240,7 @@ def test_scs_builds_command_and_passes_returncode_through():
         run={"return_value": MagicMock(returncode=7)},
     )
 
-    mocks.setup.assert_called_once_with("mycloud")
+    mocks.prepare.assert_called_once_with("mycloud")
 
     args, kwargs = mocks.run.call_args
     command = args[0]
@@ -232,7 +252,7 @@ def test_scs_builds_command_and_passes_returncode_through():
     assert kwargs["cwd"] == "/scs-tests/"
     assert kwargs["check"] is False
 
-    mocks.cleanup.assert_called_once_with(["/tmp/f1"], "/orig")
+    mocks.release.assert_called_once_with(mocks.cloud_env)
     assert mocks.result == 7
 
 
@@ -261,19 +281,42 @@ def test_scs_returns_one_when_check_tool_is_missing(loguru_logs):
         "SCS compliance check tool not found" in record["message"]
         for record in loguru_logs
     )
-    mocks.cleanup.assert_called_once_with(["/tmp/f1"], "/orig")
+    mocks.release.assert_called_once_with(mocks.cloud_env)
 
 
 def test_scs_returns_one_on_unexpected_subprocess_error():
     mocks = _run_scs([], run={"side_effect": RuntimeError("boom")})
 
     assert mocks.result == 1
-    mocks.cleanup.assert_called_once_with(["/tmp/f1"], "/orig")
+    mocks.release.assert_called_once_with(mocks.cloud_env)
 
 
-@pytest.mark.parametrize("clouds", ["/tmp/clouds.yml", "/tmp/clouds.yaml"])
-def test_scs_passes_the_config_the_helper_wrote(clouds):
-    mocks = _run_scs([], setup=("pw", [clouds, "/tmp/secure.yml"], "/orig", True))
-    env = mocks.run.call_args.kwargs["env"]
-    assert env["OS_CLIENT_CONFIG_FILE"] == clouds
-    assert env["OS_CLIENT_SECURE_FILE"] == "/tmp/secure.yml"
+def test_scs_passes_the_generated_config_in_environment(monkeypatch):
+    monkeypatch.setenv("OSISM_TEST_MARKER", "kept")
+
+    mocks = _run_scs([])
+
+    kwargs = mocks.run.call_args.kwargs
+    assert kwargs["env"]["OS_CLIENT_CONFIG_FILE"] == "/dev/shm/x/clouds.yaml"
+    assert kwargs["env"]["OS_CLIENT_SECURE_FILE"] == "/dev/shm/x/secure.yaml"
+    assert kwargs["env"]["OSISM_TEST_MARKER"] == "kept"
+    assert kwargs["cwd"] == "/scs-tests/"
+
+
+def test_scs_releases_after_unexpected_exception():
+    """An exception that escapes the subprocess handling (here one not derived
+    from ``Exception``) still releases the cloud environment."""
+    from osism.tasks.openstack import CloudEnvironment, CloudSetup
+
+    cmd, parsed_args = parse_args(validate.Scs, [])
+    cloud_env = CloudEnvironment(CloudSetup.READY, "pw", dict(CLIENT_ENV))
+
+    with patch(
+        "osism.tasks.openstack.prepare_cloud_environment", return_value=cloud_env
+    ), patch("osism.tasks.openstack.release_cloud_environment") as release, patch(
+        "osism.commands.validate.subprocess.run", side_effect=KeyboardInterrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            cmd.take_action(parsed_args)
+
+    release.assert_called_once_with(cloud_env)
