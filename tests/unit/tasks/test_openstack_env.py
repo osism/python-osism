@@ -680,3 +680,28 @@ def test_is_vault_encrypted(tmp_path, content, expected):
 
 def test_is_vault_encrypted_unreadable(tmp_path):
     assert openstack_tasks._is_vault_encrypted(str(tmp_path / "missing")) is False
+
+
+@pytest.mark.parametrize(
+    "temp_files, expected",
+    [
+        (
+            ["/tmp/clouds.yml", "/tmp/secure.yml"],
+            {
+                "OS_CLIENT_CONFIG_FILE": "/tmp/clouds.yml",
+                "OS_CLIENT_SECURE_FILE": "/tmp/secure.yml",
+            },
+        ),
+        (
+            ["/tmp/clouds.yaml", "/tmp/secure.yaml"],
+            {
+                "OS_CLIENT_CONFIG_FILE": "/tmp/clouds.yaml",
+                "OS_CLIENT_SECURE_FILE": "/tmp/secure.yaml",
+            },
+        ),
+        (["/tmp/secure.yml"], {"OS_CLIENT_SECURE_FILE": "/tmp/secure.yml"}),
+        ([], {}),
+    ],
+)
+def test_cloud_config_env(temp_files, expected):
+    assert openstack_tasks.cloud_config_env(temp_files) == expected

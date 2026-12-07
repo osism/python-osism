@@ -667,6 +667,27 @@ def setup_cloud_environment(cloud):
         return None, temp_files_to_cleanup, original_cwd, False
 
 
+def cloud_config_env(temp_files):
+    """Map the files written by setup_cloud_environment to the environment
+    variables openstacksdk reads for them.
+
+    Args:
+        temp_files (list): Paths returned by setup_cloud_environment
+
+    Returns:
+        dict: OS_CLIENT_CONFIG_FILE and/or OS_CLIENT_SECURE_FILE, for the
+        kinds present in temp_files
+    """
+    env = {}
+    for path in temp_files:
+        name = os.path.basename(path)
+        if name in ("clouds.yml", "clouds.yaml"):
+            env["OS_CLIENT_CONFIG_FILE"] = path
+        elif name in ("secure.yml", "secure.yaml"):
+            env["OS_CLIENT_SECURE_FILE"] = path
+    return env
+
+
 def cleanup_cloud_environment(temp_files_to_cleanup, original_cwd):
     """
     Clean up temporary files and restore working directory.
