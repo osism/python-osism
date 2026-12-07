@@ -18,7 +18,10 @@ import pytest
 import yaml
 
 from osism.tasks import openstack as openstack_tasks
-from osism.tasks.openstack import CloudEnvironment, CloudSetup
+from osism.tasks.openstack import CloudEnvironment, CloudPasswordError, CloudSetup
+
+# Captured before the ``config`` fixture replaces it
+real_load_cloud_password = openstack_tasks.load_cloud_password
 
 VAULT_HEADER = "$ANSIBLE_VAULT;1.1;AES256\n6162636465\n3031323334\n"
 ENV_VARS = ("OS_CLIENT_CONFIG_FILE", "OS_CLIENT_SECURE_FILE")
@@ -36,7 +39,8 @@ def _clouds(*names):
 @pytest.fixture
 def config(tmp_path, mocker, monkeypatch):
     """A config tree under ``tmp_path`` with ``clouds.yaml`` for ``admin`` and
-    ``other``; passwords come from ``config.passwords``."""
+    ``other``; ``load_cloud_password`` (``config.load``) answers from
+    ``config.passwords``."""
     config_dir = tmp_path / "etc-openstack"
     config_dir.mkdir()
     shm = tmp_path / "shm"
@@ -52,8 +56,8 @@ def config(tmp_path, mocker, monkeypatch):
     )
     mocker.patch.object(openstack_tasks, "SECRETS_FILE", str(tmp_path / "secrets.yml"))
     mocker.patch.object(openstack_tasks, "CLOUD_ENV_DIR", str(shm))
-    mocker.patch.object(
-        openstack_tasks, "get_cloud_password", side_effect=passwords.get
+    load = mocker.patch.object(
+        openstack_tasks, "load_cloud_password", side_effect=passwords.get
     )
     for name in ENV_VARS:
         monkeypatch.delenv(name, raising=False)
@@ -66,6 +70,7 @@ def config(tmp_path, mocker, monkeypatch):
     cfg.dir = config_dir
     cfg.shm = shm
     cfg.passwords = passwords
+    cfg.load = load
     return cfg
 
 
@@ -256,20 +261,121 @@ def test_fallback_skips_encrypted_secure_yml(config, loguru_logs):
     )
 
 
-def test_no_credentials_is_an_error(config, loguru_logs):
+def test_no_credentials_is_not_configured(config, loguru_logs):
     config.passwords.clear()
-    (config.dir / "secure.yml").write_text(VAULT_HEADER)
 
-    cloud_env = openstack_tasks.prepare_cloud_environment("admin-system")
+    cloud_env = openstack_tasks.prepare_cloud_environment("admin")
 
-    assert cloud_env.status is CloudSetup.ERROR
+    assert cloud_env.status is CloudSetup.NOT_CONFIGURED
     assert not cloud_env.ok
+    assert cloud_env.message == openstack_tasks.no_credentials_message("admin")
+    assert cloud_env.password is None
+    assert cloud_env.env == {"OS_CLIENT_CONFIG_FILE": str(config.dir / "clouds.yaml")}
+    assert cloud_env.tmpdir is None
+    assert os.listdir(config.shm) == []
+    # Whether this is an error is the caller's call
+    assert not any(r["level"] == "ERROR" for r in loguru_logs)
+
+
+def test_no_credentials_without_clouds_file(config):
+    config.passwords.clear()
+    (config.dir / "clouds.yaml").unlink()
+
+    cloud_env = openstack_tasks.prepare_cloud_environment("admin")
+
+    assert cloud_env.status is CloudSetup.NOT_CONFIGURED
     assert cloud_env.env == {}
     assert cloud_env.tmpdir is None
+
+
+@pytest.mark.parametrize("name", ["secure.yml", "secure.yaml"])
+def test_encrypted_secure_file_is_hidden(config, name):
+    config.passwords.clear()
+    (config.dir / name).write_text(VAULT_HEADER)
+
+    cloud_env = openstack_tasks.prepare_cloud_environment("admin")
+
+    try:
+        assert cloud_env.status is CloudSetup.NOT_CONFIGURED
+        tmpdir = cloud_env.tmpdir
+        assert os.path.dirname(tmpdir) == str(config.shm)
+        assert _mode(tmpdir) == 0o700
+        secure = cloud_env.env["OS_CLIENT_SECURE_FILE"]
+        assert secure == os.path.join(tmpdir, "secure.yaml")
+        assert _mode(secure) == 0o600
+        assert _load(secure) == {}
+        assert cloud_env.env["OS_CLIENT_CONFIG_FILE"] == str(config.dir / "clouds.yaml")
+    finally:
+        openstack_tasks.release_cloud_environment(cloud_env)
+
+    assert os.listdir(config.shm) == []
+
+
+def test_hiding_encrypted_secure_file_fails_cleanly(config, mocker, loguru_logs):
+    config.passwords.clear()
+    (config.dir / "secure.yml").write_text(VAULT_HEADER)
+    mocker.patch.object(
+        openstack_tasks.yaml, "safe_dump", side_effect=OSError("disk full")
+    )
+
+    cloud_env = openstack_tasks.prepare_cloud_environment("admin")
+
+    assert cloud_env.status is CloudSetup.ERROR
+    assert cloud_env.tmpdir is None
+    assert os.listdir(config.shm) == []
     assert any(
-        r["level"] == "ERROR" and "os_password_admin_system" in r["message"]
+        r["level"] == "ERROR" and "Failed to set up cloud environment" in r["message"]
         for r in loguru_logs
     )
+
+
+VAULT_ERROR = (
+    "Cannot decrypt secrets.yml: the Ansible vault password is not available. "
+    "Run 'osism set vault password'."
+)
+
+
+def test_vault_error_is_error(config, loguru_logs):
+    config.load.side_effect = CloudPasswordError(VAULT_ERROR)
+
+    cloud_env = openstack_tasks.prepare_cloud_environment("admin")
+
+    assert cloud_env.status is CloudSetup.ERROR
+    assert cloud_env.env == {}
+    assert cloud_env.tmpdir is None
+    assert os.listdir(config.shm) == []
+    assert any(
+        r["level"] == "ERROR" and r["message"] == VAULT_ERROR for r in loguru_logs
+    )
+
+
+def test_vault_error_falls_back_to_plain_secure_file(config, mocker, loguru_logs):
+    """A legacy manager whose vault password is gone (e.g. after a container
+    recreate) keeps working from its plain secure.yml."""
+    config.load.side_effect = real_load_cloud_password
+    (config.root / "secrets.yml").write_text(VAULT_HEADER)
+    (config.dir / "secure.yml").write_text("clouds: {}\n")
+    vault = mocker.patch.object(
+        openstack_tasks.utils,
+        "get_ansible_vault_password",
+        side_effect=ValueError("Ansible vault password is not set in Redis"),
+    )
+
+    cloud_env = openstack_tasks.prepare_cloud_environment("admin")
+
+    vault.assert_called_once_with()
+    assert cloud_env.status is CloudSetup.READY
+    assert cloud_env.password is None
+    assert cloud_env.env == {
+        "OS_CLIENT_SECURE_FILE": str(config.dir / "secure.yml"),
+        "OS_CLIENT_CONFIG_FILE": str(config.dir / "clouds.yaml"),
+    }
+    assert cloud_env.tmpdir is None
+    assert any(
+        r["level"] == "WARNING" and "osism set vault password" in r["message"]
+        for r in loguru_logs
+    )
+    assert not any(r["level"] == "ERROR" for r in loguru_logs)
 
 
 @pytest.mark.parametrize("cloud", [None, ""], ids=["none", "empty"])
@@ -277,7 +383,7 @@ def test_missing_cloud_is_an_error(config, loguru_logs, cloud):
     cloud_env = openstack_tasks.prepare_cloud_environment(cloud)
 
     assert cloud_env.status is CloudSetup.ERROR
-    openstack_tasks.get_cloud_password.assert_not_called()
+    config.load.assert_not_called()
     assert any("No cloud parameter provided" in r["message"] for r in loguru_logs)
 
 
@@ -293,15 +399,53 @@ def test_password_without_clouds_file_is_ready_for_sdk_use(config):
     assert os.listdir(config.shm) == []
 
 
-def test_profile_missing_from_clouds_file_is_an_error(config, loguru_logs):
+def test_missing_profile_is_not_configured(config, loguru_logs):
     config.passwords["absent"] = "pw"
 
     cloud_env = openstack_tasks.prepare_cloud_environment("absent")
 
-    assert cloud_env.status is CloudSetup.ERROR
+    assert cloud_env.status is CloudSetup.NOT_CONFIGURED
+    assert cloud_env.message == (
+        f"Cloud profile 'absent' not found in {config.dir / 'clouds.yaml'}"
+    )
+    assert cloud_env.password is None
+    assert cloud_env.env == {"OS_CLIENT_CONFIG_FILE": str(config.dir / "clouds.yaml")}
     assert cloud_env.tmpdir is None
     assert os.listdir(config.shm) == []
-    assert any("not found in clouds config" in r["message"] for r in loguru_logs)
+    # The caller decides whether to report it
+    assert not any(r["level"] in ("WARNING", "ERROR") for r in loguru_logs)
+
+
+def test_missing_profile_hides_encrypted_secure_file(config):
+    config.passwords["absent"] = "pw"
+    (config.dir / "secure.yml").write_text(VAULT_HEADER)
+
+    cloud_env = openstack_tasks.prepare_cloud_environment("absent")
+
+    try:
+        assert cloud_env.status is CloudSetup.NOT_CONFIGURED
+        assert _load(cloud_env.env["OS_CLIENT_SECURE_FILE"]) == {}
+        assert os.path.dirname(cloud_env.env["OS_CLIENT_SECURE_FILE"]) == (
+            cloud_env.tmpdir
+        )
+    finally:
+        openstack_tasks.release_cloud_environment(cloud_env)
+
+
+def test_missing_profile_keeps_plain_secure_file(config):
+    """The profile may live in a plain secure.yml, which openstacksdk merges
+    into clouds.yaml: hand both over unchanged."""
+    config.passwords["absent"] = "pw"
+    (config.dir / "secure.yml").write_text("clouds: {}\n")
+
+    cloud_env = openstack_tasks.prepare_cloud_environment("absent")
+
+    assert cloud_env.status is CloudSetup.NOT_CONFIGURED
+    assert cloud_env.env == {
+        "OS_CLIENT_CONFIG_FILE": str(config.dir / "clouds.yaml"),
+        "OS_CLIENT_SECURE_FILE": str(config.dir / "secure.yml"),
+    }
+    assert cloud_env.tmpdir is None
 
 
 def test_write_failure_removes_dir(config, mocker, loguru_logs):
@@ -364,6 +508,41 @@ def test_shim_releases_on_error(config, mocker):
     release.assert_called_once()
     assert dict(os.environ) == environ
     assert os.listdir(config.shm) == []
+
+
+def test_shim_rejects_not_configured(config, loguru_logs):
+    config.passwords.clear()
+    (config.dir / "secure.yml").write_text(VAULT_HEADER)
+    environ = dict(os.environ)
+    cwd = os.getcwd()
+
+    result = openstack_tasks.setup_cloud_environment("admin-system")
+
+    assert result == (None, [], cwd, False)
+    assert dict(os.environ) == environ
+    assert os.listdir(config.shm) == []
+    assert any(
+        r["level"] == "ERROR"
+        and r["message"] == openstack_tasks.no_credentials_message("admin-system")
+        for r in loguru_logs
+    )
+
+
+def test_shim_names_missing_profile_not_password(config, loguru_logs):
+    """With the password set, the operator is told the profile is missing,
+    not to set a password that is already there."""
+    config.passwords["absent"] = "pw"
+    environ = dict(os.environ)
+
+    result = openstack_tasks.setup_cloud_environment("absent")
+
+    assert result[3] is False
+    assert dict(os.environ) == environ
+    errors = [r["message"] for r in loguru_logs if r["level"] == "ERROR"]
+    assert errors == [
+        f"Cloud profile 'absent' not found in {config.dir / 'clouds.yaml'}"
+    ]
+    assert not any("Set 'os_password_" in r["message"] for r in loguru_logs)
 
 
 def test_cleanup_ignores_plain_paths_and_keeps_cwd(config, tmp_path):

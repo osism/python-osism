@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from osism.commands import stress
-from osism.tasks.openstack import CloudEnvironment, CloudSetup
+from osism.tasks.openstack import CloudEnvironment, CloudSetup, no_credentials_message
 
 STRESS_TOOL = "/openstack-simple-stress/openstack_simple_stress/main.py"
 
@@ -15,17 +15,17 @@ CLIENT_ENV = {
 }
 
 
-def _run(args, run_mock=None, setup_success=True):
+def _run(args, run_mock=None, setup_success=True, cloud_env=None):
     """Drive OpenStackStress.take_action with the cloud environment mocked;
     return ``(result, run_mock, prepare, release)``."""
     cmd = stress.OpenStackStress(MagicMock(), MagicMock())
     parsed_args = cmd.get_parser("test").parse_args(args)
 
-    if setup_success:
+    if cloud_env is None and setup_success:
         cloud_env = CloudEnvironment(
             CloudSetup.READY, "pw", dict(CLIENT_ENV), "/dev/shm/x"
         )
-    else:
+    elif cloud_env is None:
         cloud_env = CloudEnvironment(CloudSetup.ERROR)
     prepare = MagicMock(return_value=cloud_env)
     release = MagicMock()
@@ -146,6 +146,24 @@ def test_setup_failure_returns_1():
     assert result == 1
     run_mock.assert_not_called()
     release.assert_called_once_with(prepare.return_value)
+
+
+def test_not_configured_returns_1_naming_the_missing_password(loguru_logs):
+    cloud_env = CloudEnvironment(
+        CloudSetup.NOT_CONFIGURED,
+        message=no_credentials_message("simple-stress"),
+    )
+
+    result, run_mock, prepare, release = _run([], cloud_env=cloud_env)
+
+    assert result == 1
+    run_mock.assert_not_called()
+    release.assert_called_once_with(cloud_env)
+    assert any(
+        r["level"] == "ERROR"
+        and r["message"] == no_credentials_message("simple-stress")
+        for r in loguru_logs
+    )
 
 
 def test_release_after_unexpected_exception(mocker):
