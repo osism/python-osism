@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import os
 import subprocess
 
 from cliff.command import Command
@@ -65,31 +66,30 @@ class OpenStackStress(Command):
         if "--help" in parsed_args.tool_args:
             return self._run(command)
 
-        from osism.tasks.openstack import get_cloud_helpers
-
-        setup_cloud_environment, _, cleanup_cloud_environment = get_cloud_helpers()
-
-        _, temp_files, original_cwd, success = setup_cloud_environment(
-            parsed_args.cloud
+        from osism.tasks.openstack import (
+            prepare_cloud_environment,
+            release_cloud_environment,
         )
-        if not success:
-            logger.error(
-                f"Failed to set up cloud environment for '{parsed_args.cloud}'"
-            )
-            return 1
 
+        cloud_env = prepare_cloud_environment(parsed_args.cloud)
         try:
-            return self._run(command)
-        finally:
-            cleanup_cloud_environment(temp_files, original_cwd)
+            if not cloud_env.ok:
+                logger.error(
+                    f"Failed to set up cloud environment for '{parsed_args.cloud}'"
+                )
+                return 1
 
-    def _run(self, command):
+            return self._run(command, env={**os.environ, **cloud_env.env})
+        finally:
+            release_cloud_environment(cloud_env)
+
+    def _run(self, command, env=None):
         logger.debug(
             f"Executing OpenStack stress test with command: {' '.join(command)}"
         )
 
         try:
-            result = subprocess.run(command, check=False)
+            result = subprocess.run(command, env=env, check=False)
             return result.returncode
         except FileNotFoundError:
             logger.error(f"OpenStack stress tool not found at {STRESS_TOOL}")
