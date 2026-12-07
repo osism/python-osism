@@ -982,7 +982,10 @@ def project_manager(
         return run_command(
             self.request.id,
             command,
-            {"PYTHONPATH": "/openstack-project-manager"},
+            {
+                "PYTHONPATH": "/openstack-project-manager",
+                **cloud_config_env(temp_files_to_cleanup),
+            },
             *full_arguments,
             publish=publish,
             locking=locking,
@@ -1031,7 +1034,10 @@ def project_manager_sync(
         return run_command(
             self.request.id,
             command,
-            {"PYTHONPATH": "/openstack-project-manager"},
+            {
+                "PYTHONPATH": "/openstack-project-manager",
+                **cloud_config_env(temp_files_to_cleanup),
+            },
             *full_arguments,
             publish=publish,
             locking=locking,

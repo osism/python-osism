@@ -13,6 +13,7 @@ exercised through ``task.__wrapped__(...)`` (already bound to the task instance,
 so ``self.request.id`` is ``None``).
 """
 
+import os
 import pathlib
 
 import pytest
@@ -203,11 +204,15 @@ PROJECT_MANAGER_VARIANTS = [
 @pytest.mark.parametrize("task_name, script_path", PROJECT_MANAGER_VARIANTS)
 def test_project_manager_delegates(mocker, mock_os, task_name, script_path):
     """The script path is prepended to the arguments and the command runs from
-    the openstack-project-manager checkout, which is put on PYTHONPATH."""
+    the openstack-project-manager checkout, which is put on PYTHONPATH. The generated clouds.yml and secure.yml are
+    handed over through OS_CLIENT_*_FILE, as the checkout's own clouds.yml
+    would otherwise win."""
+    # cloud_config_env needs a real basename; the rest of os stays mocked
+    mock_os.path.basename.side_effect = os.path.basename
     check = mocker.patch("osism.tasks.openstack.utils.check_task_lock_and_exit")
     setup = mocker.patch(
         "osism.tasks.openstack.setup_cloud_environment",
-        return_value=("pw", ["/tmp/clouds.yaml"], "/orig", True),
+        return_value=("pw", ["/tmp/clouds.yml", "/tmp/secure.yml"], "/orig", True),
     )
     cleanup = mocker.patch("osism.tasks.openstack.cleanup_cloud_environment")
     run = mocker.patch("osism.tasks.openstack.run_command", return_value="RC")
@@ -222,7 +227,11 @@ def test_project_manager_delegates(mocker, mock_os, task_name, script_path):
     run.assert_called_once_with(
         None,
         "/usr/local/bin/python3",
-        {"PYTHONPATH": "/openstack-project-manager"},
+        {
+            "PYTHONPATH": "/openstack-project-manager",
+            "OS_CLIENT_CONFIG_FILE": "/tmp/clouds.yml",
+            "OS_CLIENT_SECURE_FILE": "/tmp/secure.yml",
+        },
         script_path,
         "--x",
         publish=False,
@@ -230,7 +239,7 @@ def test_project_manager_delegates(mocker, mock_os, task_name, script_path):
         auto_release_time=3600,
         ignore_env=True,
     )
-    cleanup.assert_called_once_with(["/tmp/clouds.yaml"], "/orig")
+    cleanup.assert_called_once_with(["/tmp/clouds.yml", "/tmp/secure.yml"], "/orig")
     assert result == "RC"
 
 
