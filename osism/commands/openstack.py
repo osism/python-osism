@@ -76,6 +76,7 @@ class Run(Command):
 
     def take_action(self, parsed_args):
         from osism.tasks.openstack import (
+            CloudSetup,
             prepare_cloud_environment,
             release_cloud_environment,
         )
@@ -97,7 +98,14 @@ class Run(Command):
 
         cloud_env = prepare_cloud_environment(parsed_args.cloud)
         try:
-            if not cloud_env.ok:
+            if cloud_env.status is CloudSetup.NOT_CONFIGURED:
+                # Commands such as '--version', '--help' or a profile with
+                # application credentials need no password from osism
+                logger.warning(
+                    f"No credentials configured for cloud '{parsed_args.cloud}'; "
+                    "running the OpenStack CLI with the unmodified clouds.yml"
+                )
+            elif not cloud_env.ok:
                 logger.error(
                     f"Failed to set up cloud environment for '{parsed_args.cloud}'"
                 )

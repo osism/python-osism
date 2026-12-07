@@ -262,11 +262,12 @@ def test_project_manager_releases_when_chdir_fails(
 ):
     mocker.patch("osism.tasks.openstack.utils.check_task_lock_and_exit")
     run = mocker.patch("osism.tasks.openstack.run_command")
-    mock_os.chdir.side_effect = [OSError("missing directory"), None]
+    mock_os.chdir.side_effect = [OSError("missing directory")]
 
     with pytest.raises(OSError):
         getattr(openstack_tasks, task_name).__wrapped__(cloud="admin")
 
+    assert mock_os.chdir.call_count == 1
     run.assert_not_called()
     cloud_env.release.assert_called_once_with(cloud_env.ready)
 

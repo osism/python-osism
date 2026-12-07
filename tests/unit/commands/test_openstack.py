@@ -17,7 +17,8 @@ These cover the wrapper contract:
 - the generated client config reaches the CLI through
   ``OS_CLIENT_CONFIG_FILE``/``OS_CLIENT_SECURE_FILE`` on top of the caller's
   environment, and the cloud environment is released on every path;
-- a failed cloud setup short-circuits before the CLI is invoked;
+- without configured credentials the CLI runs on the unmodified config with
+  one warning; a failed cloud setup short-circuits before it is invoked;
 - the CLI's exit code is propagated as the command's return code;
 - registering ``openstack`` alongside ``openstack stress`` does not
   shadow the existing stress subcommand (cliff longest-prefix routing).
@@ -42,13 +43,15 @@ def _cloud_env(ok=True):
     return CloudEnvironment(CloudSetup.ERROR)
 
 
-def _run(args, *, ok=True, run_returncode=0):
+def _run(args, *, ok=True, run_returncode=0, cloud_env=None):
     """Drive ``Run.take_action`` with the cloud environment and subprocess
     mocked; return ``(result, prepare, release, run)``."""
     cmd = openstack.Run(MagicMock(), MagicMock())
     parsed_args = cmd.get_parser("test").parse_args(args)
 
-    prepare = MagicMock(return_value=_cloud_env(ok))
+    if cloud_env is None:
+        cloud_env = _cloud_env(ok)
+    prepare = MagicMock(return_value=cloud_env)
     release = MagicMock()
     run = MagicMock()
     run.return_value.returncode = run_returncode
@@ -160,7 +163,7 @@ def test_cloud_option_selects_cloud():
     ]
 
 
-def test_returns_one_when_cloud_setup_fails():
+def test_aborts_on_setup_error():
     result, prepare, release, run = _run(
         ["server", "list"],
         ok=False,
@@ -169,6 +172,38 @@ def test_returns_one_when_cloud_setup_fails():
     assert result == 1
     run.assert_not_called()
     release.assert_called_once_with(prepare.return_value)
+
+
+def test_runs_client_when_not_configured(monkeypatch, loguru_logs):
+    """Without credentials the CLI still runs, on the unmodified config:
+    '--version', '--help' and application-credential profiles need none."""
+    monkeypatch.setenv("OSISM_TEST_MARKER", "kept")
+    unconfigured_env = {
+        "OS_CLIENT_CONFIG_FILE": "/etc/openstack/clouds.yml",
+        "OS_CLIENT_SECURE_FILE": "/dev/shm/y/secure.yaml",
+    }
+    cloud_env = CloudEnvironment(
+        CloudSetup.NOT_CONFIGURED, env=dict(unconfigured_env), tmpdir="/dev/shm/y"
+    )
+
+    result, prepare, release, run = _run(
+        ["--cloud", "ac", "configuration", "show"], cloud_env=cloud_env
+    )
+
+    assert result == 0
+    command = run.call_args[0][0]
+    assert command == ["openstack", "--os-cloud", "ac", "configuration", "show"]
+    env = run.call_args.kwargs["env"]
+    for name, value in unconfigured_env.items():
+        assert env[name] == value
+    assert env["OSISM_TEST_MARKER"] == "kept"
+    release.assert_called_once_with(cloud_env)
+    warnings = [r["message"] for r in loguru_logs if r["level"] == "WARNING"]
+    assert warnings == [
+        "No credentials configured for cloud 'ac'; running the OpenStack CLI "
+        "with the unmodified clouds.yml"
+    ]
+    assert not any(r["level"] == "ERROR" for r in loguru_logs)
 
 
 def test_rejects_passed_through_os_cloud():
@@ -247,7 +282,8 @@ def test_os_cloud_after_separator_is_rejected():
 
 def _main(argv):
     """Run the real ``osism`` entry point, so cliff's app-level parser sees
-    the arguments first; return what reaches the ``openstack`` CLI."""
+    the arguments first; return the cloud that was prepared and what reaches
+    the ``openstack`` CLI."""
     from osism.main import main
 
     run = MagicMock()
@@ -255,42 +291,68 @@ def _main(argv):
     with patch(
         "osism.tasks.openstack.prepare_cloud_environment",
         return_value=_cloud_env(),
-    ), patch("osism.tasks.openstack.release_cloud_environment"), patch(
+    ) as prepare, patch("osism.tasks.openstack.release_cloud_environment"), patch(
         "osism.commands.openstack.subprocess.run", run
     ):
         result = main(argv)
 
     assert result == 0
-    return run.call_args.args[0][3:]
+    prepare.assert_called_once()
+    return prepare.call_args.args[0], run.call_args.args[0][3:]
 
 
 @pytest.mark.parametrize(
-    "argv, forwarded",
+    "argv, cloud, forwarded",
     [
         (
             ["openstack", "--", "--debug", "server", "list"],
+            "admin",
             ["--debug", "server", "list"],
         ),
-        (["openstack", "--", "server", "list", "--help"], ["server", "list", "--help"]),
+        (
+            ["openstack", "--", "server", "list", "--help"],
+            "admin",
+            ["server", "list", "--help"],
+        ),
         (
             ["openstack", "server", "show", "--", "-weird-name"],
+            "admin",
             ["server", "show", "--", "-weird-name"],
         ),
-        (["openstack", "--", "--version"], ["--version"]),
+        (["openstack", "--", "--version"], "admin", ["--version"]),
         (
             ["openstack", "--", "--log-file", "/tmp/osc.log", "server", "list"],
+            "admin",
             ["--log-file", "/tmp/osc.log", "server", "list"],
         ),
+        # The exact argv the /usr/local/bin/openstack wrapper emits.
+        (
+            ["openstack", "--cloud", "foo", "--", "server", "list"],
+            "foo",
+            ["server", "list"],
+        ),
+        (["openstack", "--"], "admin", []),
     ],
-    ids=["debug", "help", "openstack-separator", "version", "log-file"],
+    ids=[
+        "debug",
+        "help",
+        "openstack-separator",
+        "version",
+        "log-file",
+        "wrapper-cloud",
+        "wrapper-bare",
+    ],
 )
-def test_app_level_forwarding(argv, forwarded):
-    assert _main(argv) == forwarded
+def test_app_level_forwarding(argv, cloud, forwarded):
+    assert _main(argv) == (cloud, forwarded)
 
 
 def test_app_global_option_without_separator_is_consumed():
     # Documents the cliff behaviour the separator works around.
-    assert _main(["openstack", "--debug", "server", "list"]) == ["server", "list"]
+    assert _main(["openstack", "--debug", "server", "list"]) == (
+        "admin",
+        ["server", "list"],
+    )
 
 
 def test_propagates_openstack_exit_code():

@@ -74,6 +74,8 @@ class OpenStackStress(Command):
         cloud_env = prepare_cloud_environment(parsed_args.cloud)
         try:
             if not cloud_env.ok:
+                if cloud_env.message:
+                    logger.error(cloud_env.message)
                 logger.error(
                     f"Failed to set up cloud environment for '{parsed_args.cloud}'"
                 )

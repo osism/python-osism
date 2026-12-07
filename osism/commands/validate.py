@@ -167,6 +167,8 @@ class Scs(Command):
         cloud_env = prepare_cloud_environment(cloud)
         try:
             if not cloud_env.ok:
+                if cloud_env.message:
+                    logger.error(cloud_env.message)
                 return 1
 
             command = [

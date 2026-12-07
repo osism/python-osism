@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 import enum
+from ansible import constants as ansible_constants
+from ansible.parsing.vault import VaultLib, VaultSecret
 from celery import Celery
 import os
 import re
@@ -12,7 +14,6 @@ from loguru import logger
 
 from osism import settings, utils
 from osism.tasks import Config, run_command
-from osism.tasks.conductor.utils import load_yaml_file
 
 app = Celery("openstack")
 app.config_from_object(Config)
@@ -453,69 +454,130 @@ def baremetal_node_set_target_raid_config(self, node_id_or_name, target_raid_con
     return response.ok, response.content
 
 
+class CloudPasswordError(Exception):
+    """The secrets file exists but its passwords cannot be read.
+
+    The message is safe to log: it never carries the decrypted content or a
+    parser error that could quote it.
+    """
+
+
+def no_credentials_message(cloud: str) -> str:
+    """The error for a cloud with no password and no usable secure.yml."""
+    return (
+        f"No credentials found for cloud '{cloud}'. "
+        f"Set 'os_password_{cloud.replace('-', '_')}' in {SECRETS_FILE}"
+    )
+
+
+def load_cloud_password(cloud: str) -> str | None:
+    """
+    Load the OpenStack password for a cloud profile from the secrets file.
+
+    The password is ``os_password_<cloud>`` (hyphens replaced by
+    underscores). The file may be encrypted with Ansible Vault; the vault
+    password is only requested when it is.
+
+    Returns:
+        The password, or None when the secrets file does not exist, is empty
+        or has no (or an empty) value for the key.
+
+    Raises:
+        CloudPasswordError: The file exists but cannot be read, decrypted or
+            parsed, or is not a mapping.
+    """
+    password_key = f"os_password_{cloud.replace('-', '_')}"
+    if not password_key.isidentifier():
+        logger.error(f"Invalid password key format: '{password_key}'")
+        return None
+
+    if not os.path.exists(SECRETS_FILE):
+        logger.debug(f"Secrets file not found: {SECRETS_FILE}")
+        return None
+
+    try:
+        with open(SECRETS_FILE, "rb") as f:
+            data = f.read()
+    except OSError as exc:
+        raise CloudPasswordError(
+            f"Cannot read {SECRETS_FILE}: {exc.strerror or type(exc).__name__}"
+        ) from None
+
+    if VaultLib().is_encrypted(data):
+        try:
+            vault_password = utils.get_ansible_vault_password()
+        except Exception:
+            raise CloudPasswordError(
+                f"Cannot decrypt {SECRETS_FILE}: the Ansible vault password is "
+                "not available. Run 'osism set vault password'."
+            ) from None
+        vault = VaultLib(
+            [
+                (
+                    ansible_constants.DEFAULT_VAULT_ID_MATCH,
+                    VaultSecret(vault_password.encode()),
+                )
+            ]
+        )
+        try:
+            data = vault.decrypt(data)
+        except Exception:
+            raise CloudPasswordError(
+                f"Cannot decrypt {SECRETS_FILE} with the Ansible vault password"
+            ) from None
+
+    # The parser's errors quote the offending content, so none of them is
+    # passed on; "from None" keeps them out of tracebacks, too
+    try:
+        secrets = yaml.safe_load(data.decode())
+    except Exception:
+        # Not only YAMLError: resolving a value can raise, e.g. ValueError
+        # for a timestamp such as 2026-13-45
+        raise CloudPasswordError(
+            f"Cannot parse {SECRETS_FILE}: it is not valid YAML"
+        ) from None
+
+    if secrets is None:
+        logger.debug(f"Secrets file is empty: {SECRETS_FILE}")
+        return None
+    if not isinstance(secrets, dict):
+        raise CloudPasswordError(
+            f"Cannot use {SECRETS_FILE}: it does not contain a mapping"
+        )
+
+    password = secrets.get(password_key)
+    if password is None:
+        logger.debug(f"Password key '{password_key}' not found in {SECRETS_FILE}")
+        return None
+    password_str = str(password).strip()
+    if not password_str:
+        logger.debug(f"Password key '{password_key}' is empty in {SECRETS_FILE}")
+        return None
+    logger.debug(f"Successfully loaded password for cloud '{cloud}'")
+    return password_str
+
+
 def get_cloud_password(cloud):
     """
-    Load and decrypt the OpenStack password for a specific cloud profile
-    from the secrets.yml file.
+    Load the OpenStack password for a cloud profile from the secrets file.
 
-    This function supports both encrypted (Ansible Vault) and unencrypted
-    secrets files. Encrypted files are decrypted using the vault password,
-    while unencrypted files are read directly (development mode fallback).
+    Like ``load_cloud_password``, but logs a failure to read the secrets
+    file as an error instead of raising.
 
     Args:
         cloud (str): The cloud profile name
 
     Returns:
-        str: The decrypted password or None if not found/decryptable
+        str: The password, or None if not found or not readable
     """
     if not cloud:
         logger.warning("No cloud parameter provided for password lookup")
         return None
 
-    secrets_path = SECRETS_FILE
-    # Replace hyphens with underscores for password key (admin-system -> admin_system)
-    cloud_normalized = cloud.replace("-", "_")
-    password_key = f"os_password_{cloud_normalized}"
-
     try:
-        # Check if secrets file exists
-        if not os.path.exists(secrets_path):
-            logger.warning(f"Secrets file not found: {secrets_path}")
-            return None
-
-        decrypted_secrets = load_yaml_file(secrets_path)
-        if not decrypted_secrets or not isinstance(decrypted_secrets, dict):
-            logger.warning(
-                f"Empty or invalid secrets file after decryption: {secrets_path}"
-            )
-            return None
-
-        # Extract the password for the specified cloud - validate key format first
-        if not password_key.isidentifier() or not password_key.startswith(
-            "os_password_"
-        ):
-            logger.error(f"Invalid password key format: '{password_key}'")
-            return None
-
-        password = decrypted_secrets.get(password_key)
-
-        if password is not None:
-            # Convert password to string and strip whitespace
-            password_str = str(password).strip()
-            if password_str:
-                logger.debug(f"Successfully loaded password for cloud '{cloud}'")
-                return password_str
-            else:
-                logger.warning(
-                    f"Password key '{password_key}' is empty after conversion"
-                )
-                return None
-        else:
-            logger.debug(f"Password key '{password_key}' not found in {secrets_path}")
-            return None
-
-    except Exception as exc:
-        logger.error(f"Failed to load/decrypt password for cloud '{cloud}': {exc}")
+        return load_cloud_password(cloud)
+    except CloudPasswordError as exc:
+        logger.error(str(exc))
         return None
 
 
@@ -532,6 +594,10 @@ CLOUD_ENV_VARS = ("OS_CLIENT_CONFIG_FILE", "OS_CLIENT_SECURE_FILE")
 
 class CloudSetup(enum.Enum):
     READY = "ready"
+    # No password and no plain secure.yml: the unmodified client config is
+    # all there is. Enough for 'openstack --help' or a profile with
+    # application credentials; callers that need a login abort.
+    NOT_CONFIGURED = "not_configured"
     ERROR = "error"
 
 
@@ -542,13 +608,16 @@ class CloudEnvironment:
     ``env`` holds the ``OS_CLIENT_*_FILE`` variables to hand to a subprocess
     (or, through the compatibility shim, to the process); ``tmpdir`` is the
     private directory holding generated files, removed by
-    ``release_cloud_environment``. ``saved_environ`` is used only by the shim.
+    ``release_cloud_environment``. ``message`` says why a NOT_CONFIGURED
+    result has no credentials, for callers that need them to report.
+    ``saved_environ`` is used only by the shim.
     """
 
     status: CloudSetup
     password: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     tmpdir: str | None = None
+    message: str | None = None
     saved_environ: dict[str, str | None] | None = None
 
     @property
@@ -602,7 +671,49 @@ def get_cloud_helpers():
     return setup_cloud_environment, get_openstack_connection, cleanup_cloud_environment
 
 
-def prepare_cloud_environment(cloud: str) -> CloudEnvironment:
+def _secure_file_fallback(cloud, src_secure, src_clouds):
+    """The environment for a plain secure.yml used as it is."""
+    logger.debug(f"Using {src_secure} for cloud '{cloud}'")
+    env = {"OS_CLIENT_SECURE_FILE": src_secure}
+    if src_clouds is not None:
+        env["OS_CLIENT_CONFIG_FILE"] = src_clouds
+    return CloudEnvironment(CloudSetup.READY, env=env)
+
+
+def _unconfigured_environment(cloud, src_clouds, src_secure, message):
+    """The environment for running a client on the unmodified config;
+    ``message`` says why there are no credentials.
+
+    A vault-encrypted secure.yml would make the client fail to parse its
+    config, so it is replaced by an empty secure.yaml in a private directory.
+    """
+    env = {}
+    if src_clouds is not None:
+        env["OS_CLIENT_CONFIG_FILE"] = src_clouds
+    if src_secure is not None:
+        env["OS_CLIENT_SECURE_FILE"] = src_secure
+        return CloudEnvironment(CloudSetup.NOT_CONFIGURED, env=env, message=message)
+    if not any(_is_vault_encrypted(path) for path in SECURE_FILES):
+        return CloudEnvironment(CloudSetup.NOT_CONFIGURED, env=env, message=message)
+
+    tmpdir = None
+    try:
+        tmpdir = tempfile.mkdtemp(prefix="osism-openstack-", dir=CLOUD_ENV_DIR)
+        dst_secure = os.path.join(tmpdir, "secure.yaml")
+        _write_private_yaml(dst_secure, {})
+    except Exception as exc:
+        logger.error(f"Failed to set up cloud environment for '{cloud}': {exc}")
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        return CloudEnvironment(CloudSetup.ERROR)
+
+    env["OS_CLIENT_SECURE_FILE"] = dst_secure
+    return CloudEnvironment(
+        CloudSetup.NOT_CONFIGURED, env=env, tmpdir=tmpdir, message=message
+    )
+
+
+def prepare_cloud_environment(cloud: str | None) -> CloudEnvironment:
     """
     Prepare the OpenStack client configuration for one call.
 
@@ -612,7 +723,13 @@ def prepare_cloud_environment(cloud: str) -> CloudEnvironment:
     stale or encrypted secure.yml is not read) are written into a private
     directory under CLOUD_ENV_DIR. Without a password, a plain-text
     secure.yml/secure.yaml in the config directory is used as it is
-    (backward compatibility).
+    (backward compatibility), also when secrets.yml cannot be decrypted.
+
+    Without a password or a plain secure.yml, or when the profile is
+    missing from clouds.yaml, the result is NOT_CONFIGURED: its ``env``
+    points at the unmodified config (with an encrypted secure.yml hidden),
+    for callers that can run without a login. A secrets.yml that cannot be
+    read, with no plain secure.yml to fall back on, is an ERROR.
 
     Nothing process-global is changed: the result's ``env`` names the files
     for the caller to pass to a subprocess. Every result, successful or not,
@@ -628,24 +745,26 @@ def prepare_cloud_environment(cloud: str) -> CloudEnvironment:
         logger.warning("No cloud parameter provided, skipping cloud configuration")
         return CloudEnvironment(CloudSetup.ERROR)
 
-    password = get_cloud_password(cloud)
     src_clouds = _find_clouds_file()
+
+    try:
+        password = load_cloud_password(cloud)
+    except CloudPasswordError as exc:
+        src_secure = find_secure_file()
+        if src_secure is None:
+            logger.error(str(exc))
+            return CloudEnvironment(CloudSetup.ERROR)
+        logger.warning(str(exc))
+        return _secure_file_fallback(cloud, src_secure, src_clouds)
 
     if not password:
         src_secure = find_secure_file()
-        if src_secure is None:
-            cloud_normalized = cloud.replace("-", "_")
-            logger.error(
-                f"No credentials found for cloud '{cloud}'. "
-                f"Set 'os_password_{cloud_normalized}' in {SECRETS_FILE}"
-            )
-            return CloudEnvironment(CloudSetup.ERROR)
-
-        logger.debug(f"Using {src_secure} for cloud '{cloud}'")
-        env = {"OS_CLIENT_SECURE_FILE": src_secure}
-        if src_clouds is not None:
-            env["OS_CLIENT_CONFIG_FILE"] = src_clouds
-        return CloudEnvironment(CloudSetup.READY, env=env)
+        if src_secure is not None:
+            return _secure_file_fallback(cloud, src_secure, src_clouds)
+        logger.debug(f"No credentials configured for cloud '{cloud}'")
+        return _unconfigured_environment(
+            cloud, src_clouds, None, no_credentials_message(cloud)
+        )
 
     if src_clouds is None:
         # Still return the password for direct SDK usage
@@ -653,6 +772,7 @@ def prepare_cloud_environment(cloud: str) -> CloudEnvironment:
         return CloudEnvironment(CloudSetup.READY, password=password)
 
     tmpdir = None
+    profile_found = False
     try:
         with open(src_clouds, "r") as f:
             clouds_config = yaml.safe_load(f)
@@ -660,30 +780,34 @@ def prepare_cloud_environment(cloud: str) -> CloudEnvironment:
         clouds = (
             clouds_config.get("clouds") if isinstance(clouds_config, dict) else None
         )
-        if not isinstance(clouds, dict) or cloud not in clouds:
-            logger.warning(f"Cloud profile '{cloud}' not found in clouds config")
-            return CloudEnvironment(CloudSetup.ERROR)
+        if isinstance(clouds, dict) and cloud in clouds:
+            profile_found = True
+            profile = clouds[cloud] or {}
+            clouds[cloud] = profile
+            if not profile.get("auth"):
+                profile["auth"] = {}
+            profile["auth"]["password"] = password
 
-        profile = clouds[cloud] or {}
-        clouds[cloud] = profile
-        if not profile.get("auth"):
-            profile["auth"] = {}
-        profile["auth"]["password"] = password
-
-        # mkdtemp creates the directory with mode 0700 and a unique name, so
-        # concurrent calls never share or overwrite each other's files
-        tmpdir = tempfile.mkdtemp(prefix="osism-openstack-", dir=CLOUD_ENV_DIR)
-        dst_clouds = os.path.join(tmpdir, "clouds.yaml")
-        dst_secure = os.path.join(tmpdir, "secure.yaml")
-        _write_private_yaml(dst_clouds, clouds_config)
-        # An empty secure.yaml keeps the SDK from reading
-        # /etc/openstack/secure.yml, which may hold a different password
-        _write_private_yaml(dst_secure, {})
+            # mkdtemp creates the directory with mode 0700 and a unique name,
+            # so concurrent calls never share or overwrite each other's files
+            tmpdir = tempfile.mkdtemp(prefix="osism-openstack-", dir=CLOUD_ENV_DIR)
+            dst_clouds = os.path.join(tmpdir, "clouds.yaml")
+            dst_secure = os.path.join(tmpdir, "secure.yaml")
+            _write_private_yaml(dst_clouds, clouds_config)
+            # An empty secure.yaml keeps the SDK from reading
+            # /etc/openstack/secure.yml, which may hold a different password
+            _write_private_yaml(dst_secure, {})
     except Exception as exc:
         logger.error(f"Failed to set up cloud environment for '{cloud}': {exc}")
         if tmpdir is not None:
             shutil.rmtree(tmpdir, ignore_errors=True)
         return CloudEnvironment(CloudSetup.ERROR)
+
+    if not profile_found:
+        # The password is not passed on: the profile it belongs to is absent
+        message = f"Cloud profile '{cloud}' not found in {src_clouds}"
+        logger.debug(message)
+        return _unconfigured_environment(cloud, src_clouds, find_secure_file(), message)
 
     logger.debug(f"Successfully set up cloud environment for '{cloud}'")
     return CloudEnvironment(
@@ -691,6 +815,16 @@ def prepare_cloud_environment(cloud: str) -> CloudEnvironment:
         password=password,
         env={"OS_CLIENT_CONFIG_FILE": dst_clouds, "OS_CLIENT_SECURE_FILE": dst_secure},
         tmpdir=tmpdir,
+    )
+
+
+def _log_setup_failure(cloud, cloud_env):
+    """Log why a command that needs a login is not run."""
+    if cloud_env.message:
+        logger.error(cloud_env.message)
+    logger.error(
+        "Aborting command execution: cloud environment setup failed "
+        f"for cloud '{cloud}'"
     )
 
 
@@ -722,6 +856,8 @@ def setup_cloud_environment(cloud):
     """
     cloud_env = prepare_cloud_environment(cloud)
     if not cloud_env.ok:
+        if cloud_env.message:
+            logger.error(cloud_env.message)
         release_cloud_environment(cloud_env)
         return None, [], os.getcwd(), False
 
@@ -792,15 +928,14 @@ def get_openstack_connection(cloud, password=None):
         except keystoneauth1.exceptions.http.Unauthorized:
             if find_secure_file() is not None:
                 logger.debug(
-                    f"Password from secrets.yml failed for cloud '{cloud}', "
+                    f"Password from {SECRETS_FILE} failed for cloud '{cloud}', "
                     "trying secure.yml fallback"
                 )
             else:
                 cloud_normalized = cloud.replace("-", "_")
                 logger.error(
                     f"Authentication failed for cloud '{cloud}'. "
-                    f"Check 'os_password_{cloud_normalized}' in "
-                    "/opt/configuration/environments/openstack/secrets.yml"
+                    f"Check 'os_password_{cloud_normalized}' in {SECRETS_FILE}"
                 )
                 raise SystemExit(1)
         except keystoneauth1.exceptions.auth_plugins.MissingRequiredOptions as exc:
@@ -820,8 +955,7 @@ def get_openstack_connection(cloud, password=None):
         if "password" in missing.lower():
             logger.error(
                 f"No password configured for cloud '{cloud}'. "
-                f"Set 'os_password_{cloud_normalized}' in "
-                "/opt/configuration/environments/openstack/secrets.yml"
+                f"Set 'os_password_{cloud_normalized}' in {SECRETS_FILE}"
             )
         else:
             logger.error(f"Missing configuration for cloud '{cloud}': {exc}")
@@ -830,8 +964,7 @@ def get_openstack_connection(cloud, password=None):
         cloud_normalized = cloud.replace("-", "_")
         logger.error(
             f"Authentication failed for cloud '{cloud}'. "
-            f"Check 'os_password_{cloud_normalized}' in "
-            "/opt/configuration/environments/openstack/secrets.yml"
+            f"Check 'os_password_{cloud_normalized}' in {SECRETS_FILE}"
         )
         raise SystemExit(1)
     except openstack.exceptions.SDKException as exc:
@@ -865,10 +998,7 @@ def run_openstack_command_with_cloud(
 
     try:
         if not cloud_env.ok:
-            logger.error(
-                "Aborting command execution: cloud environment setup failed "
-                f"for cloud '{cloud}'"
-            )
+            _log_setup_failure(cloud, cloud_env)
             return 1
 
         return run_command(
@@ -906,10 +1036,7 @@ def image_manager(
 
         try:
             if not cloud_env.ok:
-                logger.error(
-                    "Aborting command execution: cloud environment setup failed "
-                    f"for cloud '{cloud}'"
-                )
+                _log_setup_failure(cloud, cloud_env)
                 return 1
 
             with tempfile.TemporaryDirectory() as temp_dir:
@@ -1002,10 +1129,7 @@ def project_manager(
 
     try:
         if not cloud_env.ok:
-            logger.error(
-                "Aborting command execution: cloud environment setup failed "
-                f"for cloud '{cloud}'"
-            )
+            _log_setup_failure(cloud, cloud_env)
             return 1
 
         # Change to working directory required by openstack-project-manager;
@@ -1053,10 +1177,7 @@ def project_manager_sync(
 
     try:
         if not cloud_env.ok:
-            logger.error(
-                "Aborting command execution: cloud environment setup failed "
-                f"for cloud '{cloud}'"
-            )
+            _log_setup_failure(cloud, cloud_env)
             return 1
 
         # Change to working directory required by openstack-project-manager;

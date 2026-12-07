@@ -3,14 +3,16 @@
 """Unit tests for the cloud credential/environment helpers of
 ``osism/tasks/openstack.py``.
 
-Covers ``get_cloud_password``, ``get_cloud_helpers``, the module-level
+Covers ``load_cloud_password``/``get_cloud_password`` (against real secrets
+files under ``tmp_path``), ``get_cloud_helpers``, the module-level
 two-argument ``get_openstack_connection`` and ``run_openstack_command_with_cloud``.
 ``prepare_cloud_environment`` and its compatibility shim are tested against
 real files in ``test_openstack_cloudenv.py``.
 
-Every external effect is mocked: the helpers never touch the real filesystem
-because the module-level ``os`` name binding (plus ``builtins.open``) is
-patched (see the shared ``mock_os`` fixture in ``conftest.py``). The module-level
+Apart from the secrets file tests, every external effect is mocked: the
+helpers never touch the real filesystem because the module-level ``os`` name
+binding (plus ``builtins.open``) is patched (see the shared ``mock_os``
+fixture in ``conftest.py``). The module-level
 ``get_openstack_connection(cloud, password)`` is exercised against a patched
 ``openstack.connect``; ``openstacksdk`` and ``keystoneauth1`` are pinned runtime
 dependencies, so their real exception classes are raised instead of stand-ins.
@@ -72,13 +74,6 @@ def _files_with_content(mocker, contents):
 
 
 @pytest.fixture
-def secrets(mocker, mock_os):
-    """An existing secrets file whose parsed content the test controls."""
-    mock_os.path.exists.return_value = True
-    return mocker.patch("osism.tasks.openstack.load_yaml_file")
-
-
-@pytest.fixture
 def mock_connect(mocker, mock_os):
     """Patch ``openstack.connect`` at source; no secure.yml exists by default."""
     return mocker.patch("openstack.connect")
@@ -97,100 +92,226 @@ def command_env(mocker):
 
 
 # ---------------------------------------------------------------------------
-# get_cloud_password
+# load_cloud_password / get_cloud_password (real files)
 # ---------------------------------------------------------------------------
+
+VAULT_PASSWORD = "vault-pw"
+# Appears only in the content of broken secrets files: an error message that
+# carries it would leak file content (or a PyYAML error quoting it)
+MARKER = "zz-content-marker-zz"
+
+
+# ansible-core is not installed in the unit-test environment
+# (tests/conftest.py stubs it), so the vault is faked: an "encrypted" file is
+# a vault header naming the password it was encrypted with, then the
+# plaintext. The fake decrypts only with that password, which checks that
+# load_cloud_password hands the vault password from redis to VaultLib.
+FAKE_VAULT_HEADER = b"$ANSIBLE_VAULT;1.1;FAKE;"
+
+
+class _FakeVaultSecret:
+    def __init__(self, password):
+        self.password = password
+
+
+class _FakeVaultLib:
+    def __init__(self, secrets=None):
+        self.secrets = secrets or []
+
+    def is_encrypted(self, data):
+        return bytes(data).startswith(b"$ANSIBLE_VAULT")
+
+    def decrypt(self, data):
+        header, _, plaintext = bytes(data).partition(b"\n")
+        password = header[len(FAKE_VAULT_HEADER) :]
+        if not any(secret.password == password for _, secret in self.secrets):
+            raise RuntimeError("Decryption failed (no vault secrets were found)")
+        return plaintext
+
+
+def _encrypt(plaintext, password=VAULT_PASSWORD):
+    return FAKE_VAULT_HEADER + password.encode() + b"\n" + plaintext
+
+
+@pytest.fixture
+def secrets_file(tmp_path, mocker):
+    """``SECRETS_FILE`` pointed at a path under ``tmp_path`` (not created);
+    the vault password is available unless a test changes ``vault``."""
+    path = tmp_path / "secrets.yml"
+    mocker.patch.object(openstack_tasks, "SECRETS_FILE", str(path))
+    mocker.patch.object(openstack_tasks, "VaultLib", _FakeVaultLib)
+    mocker.patch.object(openstack_tasks, "VaultSecret", _FakeVaultSecret)
+    vault = mocker.patch.object(
+        openstack_tasks.utils,
+        "get_ansible_vault_password",
+        return_value=VAULT_PASSWORD,
+    )
+    return SimpleNamespace(path=path, vault=vault)
+
+
+def _write_plain(secrets_file, text):
+    secrets_file.path.write_text(text)
+
+
+def _write_encrypted(secrets_file, text, password=VAULT_PASSWORD):
+    secrets_file.path.write_bytes(_encrypt(text.encode(), password))
 
 
 @pytest.mark.parametrize("cloud", [None, ""], ids=["none", "empty"])
-def test_get_cloud_password_requires_cloud(mocker, loguru_logs, cloud):
+def test_get_cloud_password_requires_cloud(secrets_file, loguru_logs, cloud):
     """A falsy cloud short-circuits with a warning before any file access."""
-    load = mocker.patch("osism.tasks.openstack.load_yaml_file")
+    _write_plain(secrets_file, "os_password_admin: pw\n")
 
     assert openstack_tasks.get_cloud_password(cloud) is None
 
-    load.assert_not_called()
     assert _has_log(loguru_logs, "WARNING", "No cloud parameter provided")
 
 
-def test_get_cloud_password_missing_secrets_file(mocker, mock_os, loguru_logs):
-    """A missing secrets file yields ``None`` without parsing anything."""
-    load = mocker.patch("osism.tasks.openstack.load_yaml_file")
+@pytest.mark.parametrize(
+    "content",
+    [None, "", "# nothing here\n", "os_password_other: pw\n"],
+    ids=["missing-file", "empty-file", "only-comment", "missing-key"],
+)
+def test_load_cloud_password_not_configured(secrets_file, loguru_logs, content):
+    if content is not None:
+        _write_plain(secrets_file, content)
 
+    assert openstack_tasks.load_cloud_password("admin") is None
     assert openstack_tasks.get_cloud_password("admin") is None
 
-    mock_os.path.exists.assert_called_once_with(SECRETS_PATH)
-    load.assert_not_called()
-    assert _has_log(loguru_logs, "WARNING", "Secrets file not found")
+    secrets_file.vault.assert_not_called()
+    assert not any(r["level"] in ("WARNING", "ERROR") for r in loguru_logs)
 
 
-@pytest.mark.parametrize("content", [None, ["not", "a", "dict"]], ids=["none", "list"])
-def test_get_cloud_password_invalid_secrets_content(secrets, loguru_logs, content):
-    """``None`` or non-dict content from the YAML loader is rejected."""
-    secrets.return_value = content
+@pytest.mark.parametrize(
+    "cloud, content, expected",
+    [
+        ("admin-system", "os_password_admin_system: pw\n", "pw"),
+        ("admin", "os_password_admin: '  hunter2  '\n", "hunter2"),
+        ("admin", "os_password_admin: 42\n", "42"),
+    ],
+    ids=["hyphens", "strip", "coerce"],
+)
+def test_load_cloud_password_from_plain_file(secrets_file, cloud, content, expected):
+    _write_plain(secrets_file, content)
 
-    assert openstack_tasks.get_cloud_password("admin") is None
-
-    assert _has_log(loguru_logs, "WARNING", "Empty or invalid secrets file")
-
-
-def test_get_cloud_password_normalizes_hyphens(secrets):
-    """Hyphens in the cloud name map to underscores in the password key."""
-    secrets.return_value = {"os_password_admin_system": "pw"}
-
-    assert openstack_tasks.get_cloud_password("admin-system") == "pw"
-
-    secrets.assert_called_once_with(SECRETS_PATH)
+    assert openstack_tasks.load_cloud_password(cloud) == expected
+    assert openstack_tasks.get_cloud_password(cloud) == expected
+    secrets_file.vault.assert_not_called()
 
 
-def test_get_cloud_password_rejects_non_identifier_key(secrets, loguru_logs):
+@pytest.mark.parametrize("value", ["''", "'   '", "null"])
+def test_load_cloud_password_empty_value(secrets_file, value):
+    _write_plain(secrets_file, f"os_password_admin: {value}\n")
+
+    assert openstack_tasks.load_cloud_password("admin") is None
+
+
+def test_load_cloud_password_from_encrypted_file(secrets_file):
+    _write_encrypted(secrets_file, "os_password_admin: s3cret\n")
+
+    assert openstack_tasks.load_cloud_password("admin") == "s3cret"
+    secrets_file.vault.assert_called_once_with()
+
+
+def test_load_cloud_password_rejects_non_identifier_key(secrets_file, loguru_logs):
     """A cloud name producing a non-identifier key is refused with an error."""
-    secrets.return_value = {"os_password_admin": "pw"}
+    _write_plain(secrets_file, "os_password_admin: pw\n")
 
-    assert openstack_tasks.get_cloud_password("admin system") is None
+    assert openstack_tasks.load_cloud_password("admin system") is None
 
     assert _has_log(loguru_logs, "ERROR", "Invalid password key format")
 
 
-def test_get_cloud_password_key_not_found(secrets, loguru_logs):
-    """A missing password key is only a debug event, not a warning."""
-    secrets.return_value = {"os_password_other": "pw"}
+def _vault_unavailable(secrets_file):
+    _write_encrypted(secrets_file, "os_password_admin: s3cret\n")
+    secrets_file.vault.side_effect = ValueError("Ansible vault password is not set")
+
+
+def _wrong_vault_password(secrets_file):
+    _write_encrypted(secrets_file, "os_password_admin: s3cret\n", password="other")
+
+
+def _invalid_yaml(secrets_file):
+    _write_plain(secrets_file, f"os_password_admin: [{MARKER}\n")
+
+
+def _invalid_encrypted_yaml(secrets_file):
+    _write_encrypted(secrets_file, f"os_password_admin: [{MARKER}\n")
+
+
+def _invalid_date(secrets_file):
+    # PyYAML resolves the timestamp and raises ValueError, not YAMLError
+    _write_plain(secrets_file, f"os_password_admin: 2026-13-45\n{MARKER}: x\n")
+
+
+def _not_a_mapping(secrets_file):
+    _write_plain(secrets_file, f"- {MARKER}\n")
+
+
+def _not_valid_utf8(secrets_file):
+    secrets_file.path.write_bytes(b"os_password_admin: \xff\xfe" + MARKER.encode())
+
+
+def _unreadable(secrets_file):
+    secrets_file.path.mkdir()
+
+
+SECRETS_FAILURES = {
+    "vault-unavailable": _vault_unavailable,
+    "wrong-vault-password": _wrong_vault_password,
+    "invalid-yaml": _invalid_yaml,
+    "invalid-encrypted-yaml": _invalid_encrypted_yaml,
+    "invalid-date": _invalid_date,
+    "not-a-mapping": _not_a_mapping,
+    "not-utf8": _not_valid_utf8,
+    "unreadable": _unreadable,
+}
+
+
+@pytest.mark.parametrize("setup", SECRETS_FAILURES.values(), ids=SECRETS_FAILURES)
+def test_load_cloud_password_raises_safe_error(secrets_file, setup):
+    setup(secrets_file)
+
+    with pytest.raises(openstack_tasks.CloudPasswordError) as excinfo:
+        openstack_tasks.load_cloud_password("admin")
+
+    message = str(excinfo.value)
+    assert str(secrets_file.path) in message
+    assert MARKER not in message
+    assert "s3cret" not in message
+
+
+def test_load_cloud_password_names_vault_command(secrets_file):
+    _vault_unavailable(secrets_file)
+
+    with pytest.raises(openstack_tasks.CloudPasswordError) as excinfo:
+        openstack_tasks.load_cloud_password("admin")
+
+    assert str(excinfo.value) == (
+        f"Cannot decrypt {secrets_file.path}: the Ansible vault password is "
+        "not available. Run 'osism set vault password'."
+    )
+
+
+@pytest.mark.parametrize("setup", SECRETS_FAILURES.values(), ids=SECRETS_FAILURES)
+def test_get_cloud_password_logs_error_and_returns_none(
+    secrets_file, loguru_logs, setup
+):
+    setup(secrets_file)
 
     assert openstack_tasks.get_cloud_password("admin") is None
 
-    assert _has_log(loguru_logs, "DEBUG", "not found")
-    assert not any(r["level"] in ("WARNING", "ERROR") for r in loguru_logs)
+    errors = [r["message"] for r in loguru_logs if r["level"] == "ERROR"]
+    assert any(str(secrets_file.path) in message for message in errors)
+    assert not any(MARKER in r["message"] for r in loguru_logs)
 
 
-def test_get_cloud_password_strips_whitespace(secrets):
-    secrets.return_value = {"os_password_admin": "  hunter2  "}
-
-    assert openstack_tasks.get_cloud_password("admin") == "hunter2"
-
-
-def test_get_cloud_password_coerces_to_string(secrets):
-    """Non-string values (e.g. YAML integers) are coerced via ``str``."""
-    secrets.return_value = {"os_password_admin": 42}
-
-    assert openstack_tasks.get_cloud_password("admin") == "42"
-
-
-@pytest.mark.parametrize("value", ["", "   "], ids=["empty", "whitespace"])
-def test_get_cloud_password_empty_value(secrets, loguru_logs, value):
-    """Values that are empty after stripping yield ``None`` with a warning."""
-    secrets.return_value = {"os_password_admin": value}
-
-    assert openstack_tasks.get_cloud_password("admin") is None
-
-    assert _has_log(loguru_logs, "WARNING", "empty after conversion")
-
-
-def test_get_cloud_password_load_error(secrets, loguru_logs):
-    """Loader exceptions are swallowed and logged as errors."""
-    secrets.side_effect = Exception("vault broken")
-
-    assert openstack_tasks.get_cloud_password("admin") is None
-
-    assert _has_log(loguru_logs, "ERROR", "Failed to load/decrypt password")
+def test_no_credentials_message():
+    assert openstack_tasks.no_credentials_message("admin-system") == (
+        "No credentials found for cloud 'admin-system'. "
+        f"Set 'os_password_admin_system' in {SECRETS_PATH}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -393,6 +514,30 @@ def test_run_openstack_command_with_cloud_releases_on_error(command_env):
         openstack_tasks.run_openstack_command_with_cloud("req-1", "/bin/x", "admin", [])
 
     command_env.release.assert_called_once_with(command_env.ready)
+
+
+def test_run_openstack_command_with_cloud_aborts_when_not_configured(
+    command_env, loguru_logs
+):
+    """Without credentials the command is not run; the message says where to
+    set them, and the environment (possibly with a per-call dir) is released."""
+    unconfigured = CloudEnvironment(
+        CloudSetup.NOT_CONFIGURED,
+        env={"OS_CLIENT_SECURE_FILE": "/dev/shm/y/s"},
+        message=openstack_tasks.no_credentials_message("admin-system"),
+    )
+    command_env.prepare.return_value = unconfigured
+
+    result = openstack_tasks.run_openstack_command_with_cloud(
+        "req-1", "/bin/x", "admin-system", []
+    )
+
+    assert result == 1
+    command_env.run.assert_not_called()
+    command_env.release.assert_called_once_with(unconfigured)
+    assert _has_log(
+        loguru_logs, "ERROR", openstack_tasks.no_credentials_message("admin-system")
+    )
 
 
 def test_run_openstack_command_with_cloud_aborts_on_setup_failure(
