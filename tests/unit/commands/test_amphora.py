@@ -55,11 +55,16 @@ def _run(command_class, args, conn, setup_success=True):
     return result, mocks
 
 
+def _octavia_timestamp(when):
+    """Format ``when`` the way the Octavia API does: UTC, without an offset."""
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
 def _make_amphora(amphora_id="amp-1", loadbalancer_id="lb-1", age=timedelta(days=31)):
     amp = MagicMock()
     amp.id = amphora_id
     amp.loadbalancer_id = loadbalancer_id
-    amp.created_at = (datetime.now(timezone.utc) - age).isoformat()
+    amp.created_at = _octavia_timestamp(datetime.now(timezone.utc) - age)
     return amp
 
 
@@ -168,6 +173,34 @@ def test_rotate_force_rotates_regardless_of_age():
     conn.load_balancer.amphorae.assert_called_once_with(
         status="ALLOCATED", loadbalancer_id="lb-1"
     )
+    conn.load_balancer.failover_load_balancer.assert_called_once_with("lb-1")
+
+
+def test_rotate_respects_offset_in_created_at():
+    conn = MagicMock()
+    amp = _make_amphora()
+    # 30 days and one hour old, expressed in UTC+02:00. Reading the wall time
+    # as UTC instead would make it look one hour short of the cutoff.
+    amp.created_at = (
+        (datetime.now(timezone.utc) - timedelta(days=30, hours=1))
+        .astimezone(timezone(timedelta(hours=2)))
+        .isoformat()
+    )
+    conn.load_balancer.amphorae.return_value = [amp]
+
+    result, mocks = _run(amphora.AmphoraRotate, [], conn)
+
+    conn.load_balancer.failover_load_balancer.assert_called_once_with("lb-1")
+
+
+def test_rotate_force_does_not_read_created_at():
+    conn = MagicMock()
+    amp = _make_amphora()
+    amp.created_at = None
+    conn.load_balancer.amphorae.return_value = [amp]
+
+    result, mocks = _run(amphora.AmphoraRotate, ["--force"], conn)
+
     conn.load_balancer.failover_load_balancer.assert_called_once_with("lb-1")
 
 
