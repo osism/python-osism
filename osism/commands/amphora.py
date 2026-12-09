@@ -128,17 +128,20 @@ class AmphoraRotate(Command):
                 if amphora.loadbalancer_id in done:
                     continue
 
-                duration = datetime.now(timezone.utc) - dateutil_parser.parse(
-                    amphora.created_at
-                )
-                if duration.total_seconds() > DEFAULT_ROTATION_AGE_SECONDS:
-                    logger.info(f"Amphora {amphora.id} is older than 30 days")
-                    rotate = True
-                elif force:
+                if force:
                     logger.info(f"Force rotation of Amphora {amphora.id}")
                     rotate = True
                 else:
-                    continue
+                    # Octavia returns created_at in UTC without an offset.
+                    created_at = dateutil_parser.parse(amphora.created_at)
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=timezone.utc)
+                    duration = datetime.now(timezone.utc) - created_at
+                    if duration.total_seconds() > DEFAULT_ROTATION_AGE_SECONDS:
+                        logger.info(f"Amphora {amphora.id} is older than 30 days")
+                        rotate = True
+                    else:
+                        continue
 
                 if rotate:
                     logger.info(
