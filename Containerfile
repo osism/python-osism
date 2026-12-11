@@ -1,6 +1,6 @@
 # Renovate updates these two lines together, see .github/renovate.json
-ARG PYTHON_VERSION=3.13.18
-ARG ALPINE_VERSION=3.24
+ARG PYTHON_VERSION=3.15.2
+ARG ALPINE_VERSION=3.25
 ARG IMAGE=registry.osism.tech/dockerhub/python
 
 FROM ${IMAGE}:${PYTHON_VERSION}-alpine${ALPINE_VERSION}
