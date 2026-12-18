@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.20261218.0] - 2026-12-18
+
+### Fixed
+- Fix periodic reconciler and fact-gathering tasks staying unregistered after a manager restart by dropping their Redis locks (osism/python-osism#2973)
+- Fix SCS validation and project manager subprocesses running without OpenStack credentials by passing them the generated cloud config (osism/python-osism#2989)
+- Fix concurrent OpenStack CLI/stress/SCS calls overwriting each other's generated cloud credentials and leaking cleartext passwords to disk by keeping per-call client config in a private in-memory (shm) directory instead of fixed /tmp paths (osism/python-osism#2989)
+- `osism openstack` no longer refuses to run commands like `--version`, `--help`, or ones using application credentials when no cloud password is configured, and reports a clearer error when a cloud's vault password is unavailable or its profile is missing from `clouds.yaml` (osism/python-osism#2989)
+- `osism manage amphora rotate` no longer crashes with a timezone comparison error when computing an amphora's age from an offset-less `created_at` timestamp (osism/python-osism#2995)
+
+### Dependencies
+- @tanstack/react-query 5.108.4 → 5.108.7 (osism/python-osism#2992, osism/python-osism#3004)
+- @types/node 24.19.4 → 24.19.5 (osism/python-osism#3006)
+- @types/react 19.3.3 → 19.3.4 (osism/python-osism#3015)
+- axios 1.21.1 → 1.22.0 (osism/python-osism#2981)
+- boto3 1.44.12 → 1.44.23 (osism/python-osism#2987, osism/python-osism#3007)
+- community.docker 5.4.1 → 5.4.2 (osism/python-osism#3013)
+- deepdiff 9.2.1 → 9.3.0 (osism/python-osism#3012)
+- eslint 10.16.0 → 10.17.0 (osism/python-osism#3014)
+- fastapi 0.165.0 → 0.168.0 (osism/python-osism#2988, osism/python-osism#3008)
+- huey 3.5.4 → 3.5.5 (osism/python-osism#3009)
+- lucide-react 1.84.0 → 1.91.0 (osism/python-osism#2975, osism/python-osism#2978, osism/python-osism#2982, osism/python-osism#2990, osism/python-osism#3003, osism/python-osism#3010)
+- netbox-manager 0.20261111.0 → 0.20261204.0 (osism/python-osism#2976)
+- next 16.4.6 → 16.5.1 (osism/python-osism#2980, osism/python-osism#3001)
+- postcss 8.5.34 → 8.5.35 (osism/python-osism#3011)
+- python-openstackclient 10.6.0 → 10.7.0 (osism/python-osism#2972)
+- tailwind-merge 3.7.1 → 3.7.3 (osism/python-osism#2974, osism/python-osism#2977)
+- uvicorn 0.55.0 → 0.57.0 (osism/python-osism#3002, osism/python-osism#3016)
+
 ## [v0.20261202.1] - 2026-12-02
 
 ### Dependencies
