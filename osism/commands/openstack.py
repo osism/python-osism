@@ -7,6 +7,8 @@ import subprocess
 from cliff.command import Command
 from loguru import logger
 
+DEFAULT_CLOUD = "admin"
+
 
 class _PassthroughParser(argparse.ArgumentParser):
     """Argument parser for a transparent OpenStack CLI passthrough.
@@ -44,15 +46,18 @@ class _PassthroughParser(argparse.ArgumentParser):
 class Run(Command):
     """Run the OpenStack CLI against a configured cloud.
 
-    Everything other than the ``--cloud`` selector is forwarded verbatim to
-    the ``openstack`` CLI, including global options that precede the
-    subcommand, e.g. ``osism openstack --os-region-name RegionOne server
+    Everything other than ``--cloud`` and ``--no-cloud`` is forwarded
+    verbatim to the ``openstack`` CLI, including global options that precede
+    the subcommand, e.g. ``osism openstack --os-region-name RegionOne server
     list``. Select the cloud profile with ``--cloud`` rather than
     ``--os-cloud``; the latter is injected automatically and rejected when
-    passed through. Options the osism CLI itself uses (--debug, -h/--help,
-    -v, -q, --version, --log-file) need a leading "--": e.g. "osism
-    openstack -- --debug server list" or "osism openstack -- server list
-    --help".
+    passed through. ``--no-cloud`` selects no profile and injects no
+    credentials; authentication and cloud selection are left to the
+    OpenStack CLI, e.g. for calls that bring their own authentication as
+    options (``--os-auth-type v3oidcpassword ...``). Options the osism CLI
+    itself uses (--debug, -h/--help, -v, -q, --version, --log-file) need a
+    leading "--": e.g. "osism openstack -- --debug server list" or "osism
+    openstack -- server list --help".
     """
 
     def get_parser(self, prog_name):
@@ -66,11 +71,18 @@ class Run(Command):
             add_help=False,
             allow_abbrev=False,
         )
-        parser.add_argument(
+        selection = parser.add_mutually_exclusive_group()
+        selection.add_argument(
             "--cloud",
             type=str,
-            default="admin",
-            help="Cloud name in clouds.yaml (default: %(default)s)",
+            default=None,
+            help=f"Cloud name in clouds.yaml (default: {DEFAULT_CLOUD})",
+        )
+        selection.add_argument(
+            "--no-cloud",
+            action="store_true",
+            help="Do not select a cloud profile or inject credentials. Leave "
+            "authentication and cloud selection to the OpenStack CLI.",
         )
         return parser
 
@@ -78,6 +90,7 @@ class Run(Command):
         from osism.tasks.openstack import (
             CloudSetup,
             prepare_cloud_environment,
+            prepare_no_cloud_environment,
             release_cloud_environment,
         )
 
@@ -96,24 +109,31 @@ class Run(Command):
             )
             return 1
 
-        cloud_env = prepare_cloud_environment(parsed_args.cloud)
+        if parsed_args.no_cloud:
+            cloud = None
+            cloud_env = prepare_no_cloud_environment()
+        else:
+            # An explicit empty --cloud is rejected by the setup, not
+            # replaced by the default
+            cloud = DEFAULT_CLOUD if parsed_args.cloud is None else parsed_args.cloud
+            cloud_env = prepare_cloud_environment(cloud)
         try:
-            if cloud_env.status is CloudSetup.NOT_CONFIGURED:
+            if cloud_env.status is CloudSetup.ERROR:
+                where = f" for '{cloud}'" if cloud else ""
+                logger.error(f"Failed to set up cloud environment{where}")
+                return 1
+            if cloud is not None and cloud_env.status is CloudSetup.NOT_CONFIGURED:
                 # Commands such as '--version', '--help' or a profile with
                 # application credentials need no password from osism
                 logger.warning(
-                    f"No credentials configured for cloud '{parsed_args.cloud}'; "
+                    f"No credentials configured for cloud '{cloud}'; "
                     "running the OpenStack CLI with the unmodified clouds.yml"
                 )
-            elif not cloud_env.ok:
-                logger.error(
-                    f"Failed to set up cloud environment for '{parsed_args.cloud}'"
-                )
-                return 1
 
-            command = ["openstack", "--os-cloud", parsed_args.cloud] + list(
-                parsed_args.arguments
-            )
+            command = ["openstack"]
+            if cloud is not None:
+                command += ["--os-cloud", cloud]
+            command += list(parsed_args.arguments)
             # Log only the leading subcommand tokens and an argument count: the
             # forwarded vector routinely carries secrets (e.g. 'user create
             # --password ...', '--secret ...') that must not end up in durable
@@ -124,9 +144,9 @@ class Run(Command):
                     break
                 subcommand.append(arg)
             logger.debug(
-                "Running 'openstack {}' against cloud '{}' ({} argument(s))".format(
+                "Running 'openstack {}' {} ({} argument(s))".format(
                     " ".join(subcommand) or "<no subcommand>",
-                    parsed_args.cloud,
+                    f"against cloud '{cloud}'" if cloud else "without a cloud",
                     len(parsed_args.arguments),
                 )
             )

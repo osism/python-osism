@@ -465,6 +465,80 @@ def test_write_failure_removes_dir(config, mocker, loguru_logs):
 
 
 # ---------------------------------------------------------------------------
+# prepare_no_cloud_environment
+# ---------------------------------------------------------------------------
+
+
+def test_no_cloud_uses_unmodified_config(config, loguru_logs):
+    cloud_env = openstack_tasks.prepare_no_cloud_environment()
+
+    assert cloud_env.status is CloudSetup.NOT_CONFIGURED
+    assert cloud_env.password is None
+    assert cloud_env.env == {"OS_CLIENT_CONFIG_FILE": str(config.dir / "clouds.yaml")}
+    assert cloud_env.tmpdir is None
+    # No password is looked up, so secrets.yml is never decrypted
+    config.load.assert_not_called()
+    assert os.listdir(config.shm) == []
+    assert not any(r["level"] in ("WARNING", "ERROR") for r in loguru_logs)
+
+
+def test_no_cloud_without_clouds_file(config):
+    (config.dir / "clouds.yaml").unlink()
+
+    cloud_env = openstack_tasks.prepare_no_cloud_environment()
+
+    assert cloud_env.status is CloudSetup.NOT_CONFIGURED
+    assert cloud_env.env == {}
+
+
+def test_no_cloud_keeps_plain_secure_file(config):
+    (config.dir / "secure.yml").write_text("clouds: {}\n")
+
+    cloud_env = openstack_tasks.prepare_no_cloud_environment()
+
+    assert cloud_env.env == {
+        "OS_CLIENT_CONFIG_FILE": str(config.dir / "clouds.yaml"),
+        "OS_CLIENT_SECURE_FILE": str(config.dir / "secure.yml"),
+    }
+    assert cloud_env.tmpdir is None
+
+
+@pytest.mark.parametrize("name", ["secure.yml", "secure.yaml"])
+def test_no_cloud_hides_encrypted_secure_file(config, name):
+    (config.dir / name).write_text(VAULT_HEADER)
+
+    cloud_env = openstack_tasks.prepare_no_cloud_environment()
+
+    try:
+        assert cloud_env.status is CloudSetup.NOT_CONFIGURED
+        secure = cloud_env.env["OS_CLIENT_SECURE_FILE"]
+        assert os.path.dirname(secure) == cloud_env.tmpdir
+        assert os.path.dirname(cloud_env.tmpdir) == str(config.shm)
+        assert _load(secure) == {}
+        assert cloud_env.env["OS_CLIENT_CONFIG_FILE"] == str(config.dir / "clouds.yaml")
+    finally:
+        openstack_tasks.release_cloud_environment(cloud_env)
+
+    assert os.listdir(config.shm) == []
+    config.load.assert_not_called()
+
+
+def test_no_cloud_hiding_fails_cleanly(config, mocker, loguru_logs):
+    (config.dir / "secure.yml").write_text(VAULT_HEADER)
+    mocker.patch.object(
+        openstack_tasks.yaml, "safe_dump", side_effect=OSError("disk full")
+    )
+
+    cloud_env = openstack_tasks.prepare_no_cloud_environment()
+
+    assert cloud_env.status is CloudSetup.ERROR
+    assert os.listdir(config.shm) == []
+    assert [r["message"] for r in loguru_logs if r["level"] == "ERROR"] == [
+        "Failed to set up cloud environment: disk full"
+    ]
+
+
+# ---------------------------------------------------------------------------
 # setup_cloud_environment / cleanup_cloud_environment (compatibility shim)
 # ---------------------------------------------------------------------------
 
