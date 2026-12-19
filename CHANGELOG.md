@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.20261219.0] - 2026-12-19
+
+### Added
+- Add `--no-cloud` to `osism openstack` to run calls that bring their own authentication (e.g. Keystone OIDC federation) without the admin cloud profile or injected credentials (osism/python-osism#3021)
+
+### Dependencies
+- pyyaml 6.0.4 → 6.0.5 (osism/python-osism#3017)
+- lucide-react 1.91.0 → 1.92.0 (osism/python-osism#3018)
+
 ## [v0.20261218.0] - 2026-12-18
 
 ### Fixed
