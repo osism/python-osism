@@ -702,7 +702,8 @@ def _unconfigured_environment(cloud, src_clouds, src_secure, message):
         dst_secure = os.path.join(tmpdir, "secure.yaml")
         _write_private_yaml(dst_secure, {})
     except Exception as exc:
-        logger.error(f"Failed to set up cloud environment for '{cloud}': {exc}")
+        where = f" for '{cloud}'" if cloud else ""
+        logger.error(f"Failed to set up cloud environment{where}: {exc}")
         if tmpdir is not None:
             shutil.rmtree(tmpdir, ignore_errors=True)
         return CloudEnvironment(CloudSetup.ERROR)
@@ -815,6 +816,22 @@ def prepare_cloud_environment(cloud: str | None) -> CloudEnvironment:
         password=password,
         env={"OS_CLIENT_CONFIG_FILE": dst_clouds, "OS_CLIENT_SECURE_FILE": dst_secure},
         tmpdir=tmpdir,
+    )
+
+
+def prepare_no_cloud_environment() -> CloudEnvironment:
+    """
+    Prepare the OpenStack client configuration for a call that selects no
+    cloud profile and brings its own authentication, e.g. as options.
+
+    No password is loaded or injected. The client sees the unmodified
+    clouds.yaml and a plain secure.yml as they are; a vault-encrypted
+    secure.yml, which the client cannot parse, is hidden behind an empty one.
+    The result is NOT_CONFIGURED, or ERROR when hiding fails, and is to be
+    handed to ``release_cloud_environment`` like any other.
+    """
+    return _unconfigured_environment(
+        None, _find_clouds_file(), find_secure_file(), None
     )
 
 

@@ -10,6 +10,9 @@ These cover the wrapper contract:
   ``--os-interface``, ``--os-region-name``) are forwarded verbatim
   rather than rejected;
 - ``--cloud`` selects a different cloud profile;
+- ``--no-cloud`` selects none: no ``--os-cloud``, no password, and only the
+  no-cloud environment (an encrypted secure.yml hidden) is prepared; it
+  cannot be combined with ``--cloud``;
 - passing ``--os-cloud`` through is rejected in favour of ``--cloud``;
 - a leading ``--`` is removed, so options the osism CLI itself consumes
   (``--debug``, ``--help``, ...) reach the ``openstack`` CLI after it, and
@@ -204,6 +207,150 @@ def test_runs_client_when_not_configured(monkeypatch, loguru_logs):
         "with the unmodified clouds.yml"
     ]
     assert not any(r["level"] == "ERROR" for r in loguru_logs)
+
+
+def _run_no_cloud(args, *, cloud_env=None):
+    """Like ``_run``, but also mock ``prepare_no_cloud_environment``; return
+    ``(result, prepare, prepare_no_cloud, release, run)``."""
+    cmd = openstack.Run(MagicMock(), MagicMock())
+    parsed_args = cmd.get_parser("test").parse_args(args)
+
+    if cloud_env is None:
+        cloud_env = CloudEnvironment(
+            CloudSetup.NOT_CONFIGURED,
+            env={"OS_CLIENT_CONFIG_FILE": "/etc/openstack/clouds.yml"},
+        )
+    prepare = MagicMock()
+    prepare_no_cloud = MagicMock(return_value=cloud_env)
+    release = MagicMock()
+    run = MagicMock()
+    run.return_value.returncode = 0
+
+    with patch("osism.tasks.openstack.prepare_cloud_environment", prepare), patch(
+        "osism.tasks.openstack.prepare_no_cloud_environment", prepare_no_cloud
+    ), patch("osism.tasks.openstack.release_cloud_environment", release), patch(
+        "osism.commands.openstack.subprocess.run", run
+    ):
+        result = cmd.take_action(parsed_args)
+
+    return result, prepare, prepare_no_cloud, release, run
+
+
+OIDC_ARGS = [
+    "--os-auth-type",
+    "v3oidcpassword",
+    "--os-auth-url",
+    "https://keystone.example.invalid/v3",
+    "--os-username",
+    "alice",
+    "--os-password",
+    "secret",
+    "token",
+    "issue",
+]
+
+
+def test_no_cloud_selects_no_profile(monkeypatch, loguru_logs):
+    """Calls that bring their own authentication run without a profile: the
+    admin profile's password keys would be merged into their options."""
+    monkeypatch.setenv("OSISM_TEST_MARKER", "kept")
+
+    result, prepare, prepare_no_cloud, release, run = _run_no_cloud(
+        ["--no-cloud", "--"] + OIDC_ARGS
+    )
+
+    assert result == 0
+    prepare.assert_not_called()
+    prepare_no_cloud.assert_called_once_with()
+    assert run.call_args.args[0] == ["openstack"] + OIDC_ARGS
+    env = run.call_args.kwargs["env"]
+    assert env["OS_CLIENT_CONFIG_FILE"] == "/etc/openstack/clouds.yml"
+    assert env["OSISM_TEST_MARKER"] == "kept"
+    release.assert_called_once_with(prepare_no_cloud.return_value)
+    assert not any(r["level"] in ("WARNING", "ERROR") for r in loguru_logs)
+
+
+@pytest.mark.parametrize(
+    "args", [["--cloud", "", "server", "list"], ["--cloud=", "server", "list"]]
+)
+def test_empty_cloud_is_not_the_default(args):
+    """An empty cloud name, e.g. from an unset variable, must not fall back
+    to the admin profile."""
+    result, prepare, release, run = _run(args, ok=False)
+
+    assert result == 1
+    prepare.assert_called_once_with("")
+    run.assert_not_called()
+
+
+def test_no_cloud_forwards_help():
+    result, prepare, prepare_no_cloud, release, run = _run_no_cloud(
+        ["--no-cloud", "--", "--help"]
+    )
+
+    assert result == 0
+    assert run.call_args.args[0] == ["openstack", "--help"]
+
+
+def test_no_cloud_aborts_on_setup_error(loguru_logs):
+    result, prepare, prepare_no_cloud, release, run = _run_no_cloud(
+        ["--no-cloud", "--", "server", "list"],
+        cloud_env=CloudEnvironment(CloudSetup.ERROR),
+    )
+
+    assert result == 1
+    run.assert_not_called()
+    release.assert_called_once_with(prepare_no_cloud.return_value)
+    assert [r["message"] for r in loguru_logs if r["level"] == "ERROR"] == [
+        "Failed to set up cloud environment"
+    ]
+
+
+def test_no_cloud_rejects_passed_through_os_cloud():
+    result, prepare, prepare_no_cloud, release, run = _run_no_cloud(
+        ["--no-cloud", "--", "--os-cloud", "other", "server", "list"]
+    )
+
+    assert result == 1
+    prepare_no_cloud.assert_not_called()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--cloud", "demo", "--no-cloud", "--", "server", "list"],
+        ["--no-cloud", "--cloud=demo", "server", "list"],
+    ],
+    ids=["cloud-first", "no-cloud-first"],
+)
+def test_cloud_and_no_cloud_are_exclusive(args):
+    cmd = openstack.Run(MagicMock(), MagicMock())
+
+    with pytest.raises(SystemExit) as excinfo:
+        cmd.get_parser("test").parse_args(args)
+
+    assert excinfo.value.code == 2
+
+
+def test_no_cloud_from_wrapper_argv():
+    """The exact argv the /usr/local/bin/openstack wrapper emits when no
+    cloud is named, through the real ``osism`` entry point."""
+    from osism.main import main
+
+    run = MagicMock()
+    run.return_value.returncode = 0
+    with patch("osism.tasks.openstack.prepare_cloud_environment") as prepare, patch(
+        "osism.tasks.openstack.prepare_no_cloud_environment",
+        return_value=CloudEnvironment(CloudSetup.NOT_CONFIGURED),
+    ), patch("osism.tasks.openstack.release_cloud_environment"), patch(
+        "osism.commands.openstack.subprocess.run", run
+    ):
+        result = main(["openstack", "--no-cloud", "--", "--debug", "server", "list"])
+
+    assert result == 0
+    prepare.assert_not_called()
+    assert run.call_args.args[0] == ["openstack", "--debug", "server", "list"]
 
 
 def test_rejects_passed_through_os_cloud():
