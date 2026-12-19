@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "1098affee00d22dc7da27b5e2a75dbd04c12c5f34d4e86cbc05c0e426d9d8146"
+            "sha256": "1966f5314bb55c4bad56042f42a38899d153a578c4bb738121789bd8e222ec1c"
         },
         "pipfile-spec": 6,
         "requires": {},
@@ -2951,12 +2951,12 @@
         },
         "sqlmodel": {
             "hashes": [
-                "sha256:8828720c5b6c397df72cdd055286846a352b614da80c1ba05ab7a57b2bb90821",
-                "sha256:df518bc74287e1da0b0d7833cd00f55e77cb1cdc8c27bc29f77eea27acb51c1a"
+                "sha256:7e30062167be6147d00c6ed8001e5017933ffcc382f4e63d13fe40704521c051",
+                "sha256:b47f47170c3fc0e7f44a2a10931cc400c8c26adde8eebdc54601affd14cbcd4e"
             ],
             "index": "pypi",
             "markers": "python_version >= '3.11'",
-            "version": "==0.0.50"
+            "version": "==0.0.51"
         },
         "stevedore": {
             "hashes": [
@@ -3180,11 +3180,11 @@
         },
         "xlsxwriter": {
             "hashes": [
-                "sha256:685797489e0a88470efa96c433ff463e0991edd136ca85f99811f549947efe0b",
-                "sha256:eca2c42e07de1b00a7c32154661c7b52b198cb0efa37774e3d2c4b5d79125593"
+                "sha256:2ccfa028fba09a864806f78894f3b225fe8691cf7cdad01c377fbefffafab97e",
+                "sha256:84de3a3305e003b4d5a8dfaa48af9b62dc0f3c8a216bda967d032e9e6ec738ae"
             ],
             "markers": "python_version >= '3.8'",
-            "version": "==3.3.6"
+            "version": "==3.3.7"
         },
         "xmltodict": {
             "hashes": [
