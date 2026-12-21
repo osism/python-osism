@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "f72b4a0a7415c3acb8f31e92fe1867de435c92193bfe3244acc8062c96f7b069"
+            "sha256": "ae0931c4193492b039a2cfa5468bff8c691b6f28a6965572d012ac9dae681971"
         },
         "pipfile-spec": 6,
         "requires": {},
@@ -1956,12 +1956,12 @@
         },
         "openstacksdk": {
             "hashes": [
-                "sha256:ab89b8a378af9ba74de87cf37c3f48219cdf4bf0189638a638eb0bd844888b0d",
-                "sha256:e230401a4f0df3c239c7945c4abb8b5edef8059d11afb8b208b38503a20aad9e"
+                "sha256:63329056b1e2826895bb1fc652a1dae0aabbb57c41fbab824e29c90683f2a406",
+                "sha256:b21cba1bd7d2981c7b18d7fc7d57b2e74d23ed3a6deea6d31a871336adef3b8d"
             ],
             "index": "pypi",
             "markers": "python_version >= '3.11'",
-            "version": "==4.26.0"
+            "version": "==4.27.0"
         },
         "orderly-set": {
             "hashes": [
