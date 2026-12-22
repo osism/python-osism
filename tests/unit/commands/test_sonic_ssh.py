@@ -175,7 +175,9 @@ def test_take_action_forwards_refresh_host_key(mock_utils, cmd_cls, refresh):
 
     # Stub the helpers take_action calls before _create_ssh_connection.
     cmd._get_device_from_netbox = MagicMock(return_value=MagicMock())
-    cmd._get_config_context = MagicMock(return_value={"management": {}})
+    cmd._get_config_context = MagicMock(
+        return_value={"management": {}, "sonic_config": {"PORT": {}}}
+    )
     cmd._save_config_context = MagicMock(return_value="/tmp/cfg.json")
     cmd._get_ssh_connection_details = MagicMock(return_value=("10.0.0.1", "admin"))
     # Returning None short-circuits take_action right after _create_ssh_connection.

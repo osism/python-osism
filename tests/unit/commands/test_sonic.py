@@ -8,7 +8,9 @@ module covers the remaining ``SonicCommandBase`` helpers and the
 ``take_action`` control flow of the SSH-driven commands.
 """
 
+import builtins
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, mock_open, patch
 
@@ -16,6 +18,7 @@ import paramiko
 import pytest
 
 from osism.commands import sonic
+from osism.tasks.conductor.sonic.exporter import save_config_to_netbox
 
 
 class _ConcreteSonicCommand(sonic.SonicCommandBase):
@@ -41,6 +44,18 @@ def make_ssh(exit_status=0, stdout=b"", stderr=b""):
     ssh = MagicMock()
     ssh.exec_command.return_value = _make_exec_result(exit_status, stdout, stderr)
     return ssh
+
+
+@pytest.fixture
+def tmp_dir_redirect(tmp_path):
+    """Redirect the files the commands open below /tmp to ``tmp_path``."""
+    real_open = builtins.open
+
+    def redirected_open(path, *args, **kwargs):
+        return real_open(tmp_path / Path(path).name, *args, **kwargs)
+
+    with patch("osism.commands.sonic.open", redirected_open, create=True):
+        yield tmp_path
 
 
 # --- SonicCommandBase._get_device_from_netbox ---
@@ -107,6 +122,41 @@ def test_get_config_context_filters_underscore_keys():
     )
     result = _make_base()._get_config_context(device, "sw1")
     assert result == {"management": {"ip": "10.0.0.1"}}
+
+
+# --- SonicCommandBase._get_sonic_config ---
+
+
+def test_get_sonic_config_returns_only_the_generated_configuration():
+    config_context = {
+        "management": {"ip": "10.0.0.5"},
+        "frr_parameters": {"asn": 4200000001},
+        "sonic_config": {"PORT": {"Ethernet0": {"admin_status": "up"}}},
+    }
+    device = SimpleNamespace(name="leaf-1")
+
+    result = _make_base()._get_sonic_config(config_context, device, "sw1")
+
+    assert result == {"PORT": {"Ethernet0": {"admin_status": "up"}}}
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [{}, {"sonic_config": None}, {"sonic_config": {}}],
+    ids=["absent", "none", "empty"],
+)
+def test_get_sonic_config_missing(stored, loguru_logs):
+    config_context = {"management": {"ip": "10.0.0.5"}, **stored}
+    # "osism sync sonic" finds a device by its NetBox name only, so the hint
+    # has to name the device and not the hostname the operator passed.
+    device = SimpleNamespace(name="leaf-1")
+
+    assert _make_base()._get_sonic_config(config_context, device, "sw1") is None
+
+    errors = [r["message"] for r in loguru_logs if r["level"] == "ERROR"]
+    assert len(errors) == 1
+    assert "Device sw1 has no 'sonic_config'" in errors[0]
+    assert "osism sync sonic leaf-1" in errors[0]
 
 
 # --- SonicCommandBase._save_config_context ---
@@ -313,7 +363,9 @@ _LOAD_SSH_STEPS = [
 
 def _stub_pre_ssh_helpers(cmd, ssh):
     cmd._get_device_from_netbox = MagicMock(return_value=MagicMock())
-    cmd._get_config_context = MagicMock(return_value={"management": {"ip": "10.0.0.1"}})
+    cmd._get_config_context = MagicMock(
+        return_value={"management": {"ip": "10.0.0.1"}, "sonic_config": {"PORT": {}}}
+    )
     cmd._save_config_context = MagicMock(return_value="/tmp/cfg.json")
     cmd._get_ssh_connection_details = MagicMock(return_value=("10.0.0.1", "admin"))
     cmd._create_ssh_connection = MagicMock(return_value=ssh)
@@ -544,6 +596,73 @@ def test_reload_returns_one_when_save_fails():
     parsed_args = cmd.get_parser("test").parse_args(["sw1"])
 
     assert cmd.take_action(parsed_args) == 1
+
+
+# --- Upload of the generated configuration by Load and Reload ---
+
+
+@pytest.mark.parametrize(
+    "cmd_cls", [sonic.Load, sonic.Reload], ids=lambda c: c.__name__
+)
+def test_uploaded_file_equals_generated_configuration(cmd_cls, tmp_dir_redirect):
+    """The commands upload what the exporter stored, and nothing else."""
+    generated = {
+        "PORT": {"Ethernet0": {"admin_status": "up", "lanes": "1,2,3,4"}},
+        "NTP_SERVER": {"10.0.0.1": {}},
+    }
+    device = SimpleNamespace(
+        name="sw1",
+        local_context_data={
+            "_meta": {"source": "test"},
+            "management": {"ip": "10.0.0.5", "username": "ops"},
+            "frr_parameters": {"asn": 4200000001},
+        },
+        save=MagicMock(),
+    )
+    save_config_to_netbox(device, generated)
+
+    uploads = []
+
+    def put(local_path, remote_path):
+        content = (tmp_dir_redirect / Path(local_path).name).read_text()
+        uploads.append((remote_path, json.loads(content)))
+
+    ssh = make_ssh()
+    ssh.open_sftp.return_value.put.side_effect = put
+    cmd = cmd_cls(MagicMock(), MagicMock())
+    cmd._get_device_from_netbox = MagicMock(return_value=device)
+    cmd._create_ssh_connection = MagicMock(return_value=ssh)
+    parsed_args = cmd.get_parser("test").parse_args(["sw1"])
+
+    assert cmd.take_action(parsed_args) == 0
+
+    assert uploads == [("/tmp/config_db_sw1_current.json", generated)]
+    # The SSH details come from a sibling key of the uploaded configuration.
+    cmd._create_ssh_connection.assert_called_once_with("10.0.0.5", "ops", False)
+
+
+@pytest.mark.parametrize(
+    "cmd_cls", [sonic.Load, sonic.Reload], ids=lambda c: c.__name__
+)
+@pytest.mark.parametrize(
+    "config_context",
+    [{"management": {"ip": "10.0.0.1"}}, {}],
+    ids=["siblings", "underscore_keys_only"],
+)
+def test_nothing_is_uploaded_without_sonic_config(cmd_cls, config_context, loguru_logs):
+    cmd = cmd_cls(MagicMock(), MagicMock())
+    _stub_pre_ssh_helpers(cmd, make_ssh())
+    cmd._get_config_context.return_value = config_context
+    parsed_args = cmd.get_parser("test").parse_args(["sw1"])
+
+    assert cmd.take_action(parsed_args) == 1
+
+    assert any(
+        "sonic_config" in record["message"] and record["level"] == "ERROR"
+        for record in loguru_logs
+    )
+    cmd._save_config_context.assert_not_called()
+    cmd._create_ssh_connection.assert_not_called()
 
 
 # --- Reboot.take_action ---
