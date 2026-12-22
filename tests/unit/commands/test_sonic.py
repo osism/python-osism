@@ -109,6 +109,41 @@ def test_get_config_context_filters_underscore_keys():
     assert result == {"management": {"ip": "10.0.0.1"}}
 
 
+# --- SonicCommandBase._get_sonic_config ---
+
+
+def test_get_sonic_config_returns_only_the_generated_configuration():
+    config_context = {
+        "management": {"ip": "10.0.0.5"},
+        "frr_parameters": {"asn": 4200000001},
+        "sonic_config": {"PORT": {"Ethernet0": {"admin_status": "up"}}},
+    }
+    device = SimpleNamespace(name="leaf-1")
+
+    result = _make_base()._get_sonic_config(config_context, device, "sw1")
+
+    assert result == {"PORT": {"Ethernet0": {"admin_status": "up"}}}
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [{}, {"sonic_config": None}, {"sonic_config": {}}],
+    ids=["absent", "none", "empty"],
+)
+def test_get_sonic_config_missing(stored, loguru_logs):
+    config_context = {"management": {"ip": "10.0.0.5"}, **stored}
+    # "osism sync sonic" finds a device by its NetBox name only, so the hint
+    # has to name the device and not the hostname the operator passed.
+    device = SimpleNamespace(name="leaf-1")
+
+    assert _make_base()._get_sonic_config(config_context, device, "sw1") is None
+
+    errors = [r["message"] for r in loguru_logs if r["level"] == "ERROR"]
+    assert len(errors) == 1
+    assert "Device sw1 has no 'sonic_config'" in errors[0]
+    assert "osism sync sonic leaf-1" in errors[0]
+
+
 # --- SonicCommandBase._save_config_context ---
 
 
