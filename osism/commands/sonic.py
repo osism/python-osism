@@ -350,12 +350,17 @@ class Load(SonicCommandBase):
 
             # Get device configuration context
             config_context = self._get_config_context(device, hostname)
-            if not config_context:
+            if config_context is None:
+                return 1
+
+            # Get the generated configuration
+            sonic_config = self._get_sonic_config(config_context, device, hostname)
+            if not sonic_config:
                 return 1
 
             # Save config context locally
             config_context_file = self._save_config_context(
-                config_context, hostname, today
+                sonic_config, hostname, today
             )
             if not config_context_file:
                 return 1
@@ -621,12 +626,17 @@ class Reload(SonicCommandBase):
 
             # Get device configuration context
             config_context = self._get_config_context(device, hostname)
-            if not config_context:
+            if config_context is None:
+                return 1
+
+            # Get the generated configuration
+            sonic_config = self._get_sonic_config(config_context, device, hostname)
+            if not sonic_config:
                 return 1
 
             # Save config context locally
             config_context_file = self._save_config_context(
-                config_context, hostname, today
+                sonic_config, hostname, today
             )
             if not config_context_file:
                 return 1
