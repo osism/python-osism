@@ -24,7 +24,7 @@ paramiko==5.1.0
 pottery==3.0.1
 prompt-toolkit==3.0.53
 pynetbox==7.9.0
-pytest-testinfra==10.2.2
+pytest-testinfra==11.0.0
 python-dateutil==2.9.0.post0
 python-openstackclient==10.8.0
 redfish==3.4.2
