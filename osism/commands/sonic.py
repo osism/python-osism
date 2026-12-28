@@ -57,6 +57,23 @@ class SonicCommandBase(Command):
 
         return filtered_context
 
+    def _get_sonic_config(self, config_context, device, hostname):
+        """Get the generated configuration from the config context
+
+        ``osism sync sonic`` stores it under the ``sonic_config`` key, next to
+        keys that other generators own. Only the value of that key has the
+        config_db.json format.
+        """
+        sonic_config = config_context.get("sonic_config")
+        if not sonic_config:
+            logger.error(
+                f"Device {hostname} has no 'sonic_config' in local_context_data, "
+                f"run 'osism sync sonic {device.name}' first"
+            )
+            return None
+
+        return sonic_config
+
     def _save_config_context(self, config_context, hostname, today):
         """Save config context to local file"""
         config_context_file = f"/tmp/config_db_{hostname}_{today}.json"
@@ -333,12 +350,17 @@ class Load(SonicCommandBase):
 
             # Get device configuration context
             config_context = self._get_config_context(device, hostname)
-            if not config_context:
+            if config_context is None:
+                return 1
+
+            # Get the generated configuration
+            sonic_config = self._get_sonic_config(config_context, device, hostname)
+            if not sonic_config:
                 return 1
 
             # Save config context locally
             config_context_file = self._save_config_context(
-                config_context, hostname, today
+                sonic_config, hostname, today
             )
             if not config_context_file:
                 return 1
@@ -604,12 +626,17 @@ class Reload(SonicCommandBase):
 
             # Get device configuration context
             config_context = self._get_config_context(device, hostname)
-            if not config_context:
+            if config_context is None:
+                return 1
+
+            # Get the generated configuration
+            sonic_config = self._get_sonic_config(config_context, device, hostname)
+            if not sonic_config:
                 return 1
 
             # Save config context locally
             config_context_file = self._save_config_context(
-                config_context, hostname, today
+                sonic_config, hostname, today
             )
             if not config_context_file:
                 return 1
@@ -1322,13 +1349,7 @@ class Validate(SonicCommandBase):
         ctx = self._get_config_context(device, hostname)
         if not ctx:
             return None
-        config = ctx.get("sonic_config")
-        if not config:
-            logger.error(
-                f"Device {hostname} has no 'sonic_config' in local_context_data."
-            )
-            return None
-        return config
+        return self._get_sonic_config(ctx, device, hostname)
 
     def _configs_from_export_dir(self, export_dir, hostnames):
         if not os.path.isdir(export_dir):
