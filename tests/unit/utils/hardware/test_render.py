@@ -10,7 +10,9 @@ import json
 import pytest
 
 from osism.utils.hardware.render import (
+    FORMATS,
     Column,
+    Metric,
     RenderError,
     add_output_arguments,
     cell,
@@ -18,6 +20,7 @@ from osism.utils.hardware.render import (
     output_columns,
     render_csv,
     render_json,
+    render_prometheus,
     render_table,
     select_columns,
     sort_rows,
@@ -75,6 +78,21 @@ def test_output_arguments():
         parser.parse_args(["--format", "yaml"])
 
 
+def test_output_arguments_with_further_formats():
+    parser = argparse.ArgumentParser()
+    add_output_arguments(parser, [*FORMATS, "prometheus"])
+
+    assert parser.parse_args([]).format == "table"
+    for name in ("table", "csv", "json", "prometheus"):
+        assert parser.parse_args(["--format", name]).format == name
+
+    # The other reports have no metrics
+    parser = argparse.ArgumentParser()
+    add_output_arguments(parser)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--format", "prometheus"])
+
+
 def test_default_columns_and_long():
     assert [c.key for c in select_columns(COLUMNS)] == [
         "device_name",
@@ -110,7 +128,7 @@ def test_no_valid_column_is_an_error():
 
 def _output_args(*argv):
     parser = argparse.ArgumentParser()
-    add_output_arguments(parser)
+    add_output_arguments(parser, [*FORMATS, "prometheus"])
     return parser.parse_args(list(argv))
 
 
@@ -120,17 +138,19 @@ def test_output_columns_of_table_and_csv():
     assert output_columns(COLUMNS, _output_args("--column", "Vendor")) == [COLUMNS[2]]
 
 
-def test_json_has_no_columns():
-    assert output_columns(COLUMNS, _output_args("--format", "json")) is None
+@pytest.mark.parametrize("name", ["json", "prometheus"])
+def test_json_and_prometheus_have_no_columns(name):
+    assert output_columns(COLUMNS, _output_args("--format", name)) is None
 
 
+@pytest.mark.parametrize("name", ["json", "prometheus"])
 @pytest.mark.parametrize(
     "argv",
     [["--column", "Vendor"], ["--column", "bogus"], ["--long"]],
 )
-def test_json_rejects_column_selection(argv):
+def test_json_and_prometheus_reject_column_selection(argv, name):
     with pytest.raises(RenderError, match="only apply to the table and CSV"):
-        output_columns(COLUMNS, _output_args("--format", "json", *argv))
+        output_columns(COLUMNS, _output_args("--format", name, *argv))
 
 
 def test_flatten_joins_nested_keys():
@@ -235,6 +255,45 @@ def test_render_json_round_trips():
 def test_render_json_refuses_what_json_cannot_express(value):
     with pytest.raises(RenderError, match="Cannot render the report as JSON"):
         render_json({"rx_power": value})
+
+
+METRICS = [
+    Metric("osism_packages_pending", "Pending packages.", "pending"),
+    Metric("osism_packages_pending_security", "Security updates.", "pending_security"),
+]
+
+
+def test_render_prometheus():
+    devices = [
+        {"name": "testbed-node-0", "pending": 12, "pending_security": 1},
+        {"name": "testbed-node-1", "pending": 0, "pending_security": None},
+    ]
+
+    assert render_prometheus(devices, METRICS).splitlines() == [
+        "# HELP osism_packages_pending Pending packages.",
+        "# TYPE osism_packages_pending gauge",
+        'osism_packages_pending{node="testbed-node-0"} 12',
+        'osism_packages_pending{node="testbed-node-1"} 0',
+        "# HELP osism_packages_pending_security Security updates.",
+        "# TYPE osism_packages_pending_security gauge",
+        'osism_packages_pending_security{node="testbed-node-0"} 1',
+    ]
+
+
+def test_render_prometheus_without_devices():
+    assert render_prometheus([], METRICS[:1]).splitlines() == [
+        "# HELP osism_packages_pending Pending packages.",
+        "# TYPE osism_packages_pending gauge",
+    ]
+
+
+@pytest.mark.parametrize(
+    "name,expected", [('a"b', r"a\"b"), ("a\\b", r"a\\b"), ("a\nb", r"a\nb")]
+)
+def test_render_prometheus_escapes_label_values(name, expected):
+    text = render_prometheus([{"name": name, "pending": 1}], METRICS[:1])
+
+    assert text.splitlines()[-1] == f'osism_packages_pending{{node="{expected}"}} 1'
 
 
 def test_write_output_prints_to_stdout(capsys):

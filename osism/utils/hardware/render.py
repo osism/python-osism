@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Rendering of hardware reports as table, CSV or JSON.
+"""Rendering of hardware reports as table, CSV, JSON or Prometheus text.
 
 A report is a list of flat rows (dicts). Columns describe which keys of a
 row are shown and under which header. The table uses the headers, CSV uses
 the keys, and JSON is built by the command itself, because it is nested per
-device instead of flat.
+device instead of flat. Prometheus text holds one gauge per metric, with a
+sample per device.
 """
 
 import csv
@@ -42,12 +43,31 @@ class Column:
     default: bool = True
 
 
-def add_output_arguments(parser) -> None:
-    """Add the output options shared by the hardware reports."""
+@dataclass(frozen=True)
+class Metric:
+    """One gauge of a report in the Prometheus text format.
+
+    Attributes:
+        name: Name of the metric
+        help: Description of the metric
+        key: Key of the value in a device entry
+    """
+
+    name: str
+    help: str
+    key: str
+
+
+def add_output_arguments(parser, formats: Sequence[str] = FORMATS) -> None:
+    """Add the output options shared by the hardware reports.
+
+    Args:
+        formats: Values ``--format`` accepts
+    """
     parser.add_argument(
         "--format",
         type=str,
-        choices=FORMATS,
+        choices=formats,
         default="table",
         help="Output format (default: table)",
     )
@@ -114,16 +134,17 @@ def output_columns(
 ) -> Optional[List[Column]]:
     """Return the columns to show for the options of ``add_output_arguments``.
 
-    JSON holds every field, so it has no columns.
+    JSON holds every field and Prometheus text holds metrics, so neither
+    has columns.
 
     Returns:
-        The columns of a table or CSV report, None for JSON
+        The columns of a table or CSV report, None for the other formats
 
     Raises:
-        RenderError: ``--column`` or ``--long`` was given with ``--format
-            json``, or none of the selected names is a column
+        RenderError: ``--column`` or ``--long`` was given with a format
+            without columns, or none of the selected names is a column
     """
-    if parsed_args.format == "json":
+    if parsed_args.format in ("json", "prometheus"):
         if parsed_args.column or parsed_args.long:
             raise RenderError(
                 "--column and --long only apply to the table and CSV formats"
@@ -208,6 +229,32 @@ def render_json(document: Any) -> str:
         return json.dumps(document, indent=2, allow_nan=False)
     except ValueError as exc:
         raise RenderError(f"Cannot render the report as JSON: {exc}") from exc
+
+
+def render_prometheus(
+    devices: Sequence[Dict[str, Any]], metrics: Sequence[Metric]
+) -> str:
+    """Render one gauge per metric in the Prometheus text format.
+
+    A device whose value is None has no sample: 0 would claim to know what
+    nobody knows. The device is named by the label ``node``, because
+    Prometheus sets ``instance`` to the host that serves the metrics.
+    """
+    lines = []
+    for metric in metrics:
+        lines.append(f"# HELP {metric.name} {metric.help}")
+        lines.append(f"# TYPE {metric.name} gauge")
+        for device in devices:
+            value = device.get(metric.key)
+            if value is not None:
+                node = _label_value(device["name"])
+                lines.append(f'{metric.name}{{node="{node}"}} {value}')
+    return "\n".join(lines)
+
+
+def _label_value(text: str) -> str:
+    """Escape a label value the way the Prometheus text format asks for."""
+    return text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
 def write_output(text: str, path: Optional[str] = None) -> None:
