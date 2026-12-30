@@ -13,7 +13,10 @@ import csv
 from dataclasses import dataclass
 import io
 import json
+import os
 from pathlib import Path
+import secrets
+import shutil
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from loguru import logger
@@ -257,10 +260,38 @@ def _label_value(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
+def _write_file(path: Path, text: str) -> None:
+    """Write a file in one step, so that no reader finds it empty or cut off.
+
+    The text goes to a temporary file next to it, which then takes its place.
+    The name ends in ``.tmp``, because the textfile collector of the
+    node_exporter reads every ``*.prom``. An existing file keeps its mode, and
+    a new one gets the mode every new file gets.
+
+    A path like ``/dev/stdout`` cannot be replaced and is written directly.
+    """
+    if path.exists() and not path.is_file():
+        path.write_text(text)
+        return
+
+    # Replace the file behind a link, and not the link
+    target = Path(os.path.realpath(path))
+    temporary = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(temporary, "x") as handle:
+            handle.write(text)
+        if target.exists():
+            shutil.copymode(target, temporary)
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def write_output(text: str, path: Optional[str] = None) -> None:
     """Print the report, or write it to a file when a path is given."""
     if path:
-        Path(path).write_text(text + "\n")
+        _write_file(Path(path), text + "\n")
         logger.info(f"Report written to {path}")
     else:
         print(text)

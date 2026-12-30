@@ -6,6 +6,8 @@ import argparse
 import csv
 import io
 import json
+import os
+import stat
 
 import pytest
 
@@ -312,3 +314,85 @@ def test_write_output_writes_a_file_and_keeps_stdout_clean(
     assert path.read_text() == "a,b\n1,2\n"
     assert capsys.readouterr().out == ""
     assert _has_log(loguru_logs, "INFO", f"Report written to {path}")
+
+
+def test_write_output_replaces_the_file_in_one_step(tmp_path, monkeypatch):
+    path = tmp_path / "osism.prom"
+    path.write_text("old\n")
+    replace = os.replace
+    seen = []
+
+    def spy(source, target):
+        # What a reader finds right before the new file takes its place
+        seen.append((path.read_text(), sorted(p.name for p in tmp_path.iterdir())))
+        assert os.path.dirname(source) == str(tmp_path)
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", spy)
+    write_output("new", str(path))
+
+    ((content, names),) = seen
+    assert content == "old\n"
+    assert len(names) == 2
+    assert [name for name in names if name.endswith(".prom")] == ["osism.prom"]
+    assert path.read_text() == "new\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["osism.prom"]
+
+
+def _mode(path):
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_write_output_keeps_the_file_readable(tmp_path):
+    path = tmp_path / "osism.prom"
+    umask = os.umask(0o022)
+    try:
+        write_output("new", str(path))
+        assert _mode(path) == 0o644
+
+        # The mode somebody gave the file
+        path.chmod(0o640)
+        write_output("newer", str(path))
+        assert _mode(path) == 0o640
+    finally:
+        os.umask(umask)
+
+
+def test_write_output_keeps_the_old_file_when_it_fails(tmp_path, monkeypatch):
+    path = tmp_path / "osism.prom"
+    path.write_text("old\n")
+
+    def fail(source, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        write_output("new", str(path))
+
+    assert path.read_text() == "old\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["osism.prom"]
+
+
+def test_write_output_follows_a_link(tmp_path):
+    (tmp_path / "data").mkdir()
+    target = tmp_path / "data" / "report.csv"
+    link = tmp_path / "report.csv"
+    link.symlink_to(target)
+
+    for text in ("created", "replaced"):
+        write_output(text, str(link))
+
+        assert link.is_symlink()
+        assert target.read_text() == f"{text}\n"
+
+
+def test_write_output_writes_to_what_is_no_file(tmp_path):
+    path = tmp_path / "pipe"
+    os.mkfifo(path)
+    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        write_output("report", str(path))
+        assert os.read(reader, 100) == b"report\n"
+    finally:
+        os.close(reader)
+    assert stat.S_ISFIFO(path.stat().st_mode)
