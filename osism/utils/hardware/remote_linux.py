@@ -7,8 +7,10 @@ standard library only, no imports from ``osism``, and no syntax newer than
 Python 3.6, because it runs with whatever interpreter the node has.
 
 It only gathers raw command output and sysfs values and prints them as one
-JSON document. All parsing happens on the manager (``parse_linux``,
-``parse_lldp``), where it can be tested against captured documents.
+JSON document. The one exception is the section ``apt_update``, which updates
+the package index of the node. All parsing happens on the manager
+(``parse_linux``, ``parse_lldp``, ``parse_packages``), where it can be tested
+against captured documents.
 """
 
 import argparse
@@ -18,10 +20,12 @@ import re
 import socket
 import subprocess
 import sys
+import time
 
 VERSION = 1
 SYS_NET = "/sys/class/net"
 SYS_DMI = "/sys/class/dmi/id"
+REBOOT_REQUIRED = "/var/run/reboot-required"
 
 ARPHRD_ETHER = "1"
 ARPHRD_INFINIBAND = "32"
@@ -40,6 +44,11 @@ SYSFS_ATTRIBUTES = [
 
 # phys_port_name of a switchdev representor, e.g. pf0vf3 or c1pf0sf2
 REPRESENTOR = re.compile(r"pf\d+(vf|sf)\d+$")
+
+# apt translates its output, and the parser reads the English one
+C_LOCALE = ["env", "LC_ALL=C"]
+# A package below a heading of apt-get -V, e.g. "   curl (8.5.0-2 => 8.5.0-3)"
+LISTED_PACKAGE = re.compile(r"^   (\S+) \(", re.MULTILINE)
 
 
 def run(argv, timeout=20):
@@ -61,6 +70,16 @@ def run(argv, timeout=20):
         "out": process.stdout,
         "err": process.stderr.strip(),
     }
+
+
+def within(seconds, runner=run, clock=time.monotonic):
+    """Return a runner whose commands share ``seconds``, counted from now."""
+    deadline = clock() + seconds
+
+    def limited(argv, timeout=None):
+        return runner(argv, timeout=max(0, deadline - clock()))
+
+    return limited
 
 
 def read(path):
@@ -213,6 +232,34 @@ def section_system(document, ports, sys_net, runner):
     )
 
 
+def section_apt_update(document, ports, sys_net, runner):
+    # Without the option, apt keeps the old index of an unreachable
+    # repository and still reports success.
+    document["apt_update"] = runner(
+        C_LOCALE + ["apt-get", "-o", "APT::Update::Error-Mode=any", "update"]
+    )
+
+
+def section_packages(document, ports, sys_net, runner):
+    # This has to match the task of the play upgrade-packages that upgrades.
+    # With -y, apt refuses what it refuses there, for example a downgrade.
+    # The play removes packages in a later task. With --autoremove, the
+    # simulation would remove a package that the play upgrades first, so apt
+    # only lists these packages, also on a node that hides the list.
+    upgrade = runner(
+        C_LOCALE
+        + ["apt-get", "-s", "-y", "-V"]
+        + ["-o", "APT::Get::HideAutoRemove=false", "dist-upgrade"]
+    )
+    policy = C_LOCALE + ["apt-cache", "policy"]
+    names = sorted(set(LISTED_PACKAGE.findall(upgrade["out"])))
+    document["apt_upgrade"] = upgrade
+    document["apt_policy"] = runner(policy)
+    # Without a name, the command would only list the repositories again
+    document["apt_versions"] = runner(policy + names) if names else None
+    document["reboot_required"] = os.path.exists(REBOOT_REQUIRED)
+
+
 SECTIONS = {
     "ports": section_ports,
     "lldp": section_lldp,
@@ -220,6 +267,8 @@ SECTIONS = {
     "module": section_module,
     "nic": section_nic,
     "system": section_system,
+    "apt_update": section_apt_update,
+    "packages": section_packages,
 }
 
 
@@ -243,6 +292,11 @@ def main(argv=None, sys_net=SYS_NET, runner=run, stream=None):
     parser.add_argument("--sections", default="ports")
     parser.add_argument("--include-vf", action="store_true")
     parser.add_argument("--include-infiniband", action="store_true")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        help="Seconds all commands together may take (default: 20 per command)",
+    )
     arguments = parser.parse_args(argv)
 
     sections = [name for name in arguments.sections.split(",") if name]
@@ -256,6 +310,9 @@ def main(argv=None, sys_net=SYS_NET, runner=run, stream=None):
         kinds.append("vf")
     if arguments.include_infiniband:
         kinds.append("infiniband")
+
+    if arguments.timeout is not None:
+        runner = within(arguments.timeout, runner)
 
     json.dump(collect(sections, kinds, sys_net, runner), stream or sys.stdout)
     return 0
