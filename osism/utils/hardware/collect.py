@@ -68,8 +68,12 @@ class Collection:
     failed: List[Dict[str, Any]] = field(default_factory=list)
 
 
-def add_collection_arguments(parser) -> None:
-    """Add the collection options shared by the hardware reports."""
+def add_collection_arguments(parser, timeout: int = 60) -> None:
+    """Add the collection options shared by the hardware reports.
+
+    Args:
+        timeout: Default of ``--timeout``, in seconds
+    """
     parser.add_argument(
         "--parallel",
         type=int,
@@ -80,9 +84,9 @@ def add_collection_arguments(parser) -> None:
     parser.add_argument(
         "--timeout",
         type=float,
-        default=60,
+        default=timeout,
         metavar="SECONDS",
-        help="Seconds one device may take (default: 60)",
+        help=f"Seconds one device may take (default: {timeout})",
     )
     parser.add_argument(
         "--dump-raw",

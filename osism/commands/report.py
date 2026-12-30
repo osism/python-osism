@@ -35,14 +35,18 @@ from osism.utils.hardware.parse_lldp import (
     sonic_neighbours,
     sonic_unread_ports,
 )
+from osism.utils.hardware.parse_packages import PackagesError, parse_packages
 from osism.utils.hardware.render import (
+    FORMATS,
     Column,
+    Metric,
     RenderError,
     add_output_arguments,
     flatten,
     output_columns,
     render_csv,
     render_json,
+    render_prometheus,
     render_table,
     select_columns,
     sort_rows,
@@ -54,6 +58,7 @@ from osism.utils.hardware.selection import (
     SelectionError,
     add_selection_arguments,
     resolve_addresses,
+    select_play_targets,
     select_targets,
 )
 from osism.utils.inventory import get_hosts_from_inventory, get_inventory_path
@@ -518,12 +523,14 @@ class Status(Command):
             )
 
 
-def _collect_hardware(parsed_args, requests, skipped=None):
+def _collect_hardware(parsed_args, requests, skipped=None, targets=None):
     """Select the devices of a hardware report and query them.
 
     Args:
         skipped: When given, collects the inventory hosts the selection had
             to leave out, see ``select_targets``
+        targets: Devices to query, instead of those the selection options
+            of ``add_selection_arguments`` select
 
     Returns:
         ``(targets, collection)``
@@ -536,7 +543,8 @@ def _collect_hardware(parsed_args, requests, skipped=None):
             f"Could not initialize {KNOWN_HOSTS_PATH}, SSH may show warnings"
         )
 
-    targets = select_targets(parsed_args, utils.nb, skipped)
+    if targets is None:
+        targets = select_targets(parsed_args, utils.nb, skipped)
     resolve_addresses(targets, resolve_host_with_fallback)
 
     collection = collect(
@@ -1375,4 +1383,221 @@ class Lldp(Command):
 
         _warn_failed(failed)
         if parsed_args.strict and (skipped or failed or findings):
+            return 1
+
+
+PACKAGES_COLUMNS = [
+    Column("package", "Package"),
+    Column("action", "Action"),
+    Column("installed", "Installed"),
+    Column("candidate", "Candidate"),
+    Column("security", "Security"),
+]
+
+# One CSV file holds all nodes, the table has a block per node instead
+PACKAGES_CSV_COLUMNS = [
+    Column("node", "Node"),
+    *PACKAGES_COLUMNS,
+    Column("reboot_required", "Reboot Required"),
+]
+
+PACKAGES_METRICS = [
+    Metric(
+        name="osism_packages_pending",
+        help="Packages the next package upgrade would install or upgrade.",
+        key="pending",
+    ),
+    Metric(
+        name="osism_packages_pending_security",
+        help="Pending packages that are security updates.",
+        key="pending_security",
+    ),
+    # A failed node has neither count, so an alert on them alone would resolve
+    Metric(
+        name="osism_packages_query_success",
+        help="Whether the node could be queried, 1 or 0. "
+        "Without success it has no other sample.",
+        key="query_success",
+    ),
+]
+
+# Share of --timeout for the commands on the node. The rest is for the login,
+# so that a slow command is reported by name before the session is aborted.
+PACKAGES_COMMAND_SHARE = 0.9
+
+
+def _known(value):
+    """Return a value as shown in a report, ``n/a`` when it is not known."""
+    return "n/a" if value is None else value
+
+
+def _packages_rows(device):
+    """Return one flat row per package of a node."""
+    return [
+        {
+            "node": device["name"],
+            "package": package["name"],
+            "action": package["action"],
+            "installed": package["installed"],
+            "candidate": package["candidate"],
+            "security": _known(package["security"]),
+            "reboot_required": device["reboot_required"],
+        }
+        for package in device["packages"]
+    ]
+
+
+def _packages_csv(devices, columns):
+    """Render the CSV report. A node without packages has a row as well."""
+    rows = []
+    for device in devices:
+        node = {"node": device["name"], "reboot_required": device["reboot_required"]}
+        rows.extend(_packages_rows(device) or [node])
+    return render_csv(rows, columns)
+
+
+def _packages_prometheus(devices, failed):
+    """Render the metrics, with a sample for every selected node."""
+    nodes = [{**device, "query_success": 1} for device in devices]
+    nodes.extend({"name": device["name"], "query_success": 0} for device in failed)
+    nodes.sort(key=lambda node: node["name"])
+    return render_prometheus(nodes, PACKAGES_METRICS)
+
+
+def _packages_table(devices, columns):
+    """Render a block per node, followed by the footer."""
+    blocks = []
+    for device in devices:
+        reboot = "" if device["reboot_required"] else "no "
+        block = [
+            f"{device['name']}: {device['pending']} pending, "
+            f"{_known(device['pending_security'])} security, {reboot}reboot required"
+        ]
+        rows = _packages_rows(device)
+        if rows:
+            block.append(render_table(rows, columns))
+        blocks.append("\n".join(block))
+
+    pending = sum(1 for device in devices if device["pending"])
+    reboots = sum(1 for device in devices if device["reboot_required"])
+    footer = [
+        f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Nodes: {len(devices)}",
+        f"Nodes with pending updates: {pending}",
+        f"Nodes that require a reboot: {reboots}",
+    ]
+    return "\n\n".join([*blocks, "\n".join(footer)])
+
+
+class Packages(Command):
+    """Report the pending package updates of nodes.
+
+    Updates the package index of the nodes first, unless --no-refresh is
+    given. No package is changed.
+
+    The nodes are those of the play upgrade-packages: the group generic, or
+    hosts_default_group if the configuration repository sets it.
+
+    The listed removals can be incomplete. An old kernel can become removable
+    only after the upgrade has installed a new one.
+    """
+
+    def get_parser(self, prog_name):
+        parser = super(Packages, self).get_parser(prog_name)
+        parser.add_argument(
+            "-l",
+            "--limit",
+            type=str,
+            help="Limit the nodes of the play upgrade-packages to an additional pattern",
+        )
+        parser.add_argument(
+            "--no-refresh",
+            action="store_true",
+            help="Do not update the package index of the nodes, report what it already lists",
+        )
+        add_output_arguments(parser, [*FORMATS, "prometheus"])
+        # A node loads its whole package index when it never did before
+        add_collection_arguments(parser, timeout=300)
+        parser.add_argument(
+            "--strict",
+            action="store_true",
+            help="Exit with 1 when a node could not be queried",
+        )
+        return parser
+
+    def take_action(self, parsed_args):
+        available = (
+            PACKAGES_CSV_COLUMNS if parsed_args.format == "csv" else PACKAGES_COLUMNS
+        )
+        try:
+            columns = output_columns(available, parsed_args)
+        except RenderError as exc:
+            logger.error(str(exc))
+            return 1
+
+        sections = ["packages"]
+        if not parsed_args.no_refresh:
+            # Updating the package index changes the nodes, reading does not
+            utils.check_task_lock_and_exit()
+            sections.insert(0, "apt_update")
+        limit = parsed_args.timeout * PACKAGES_COMMAND_SHARE
+        requests = {
+            KIND_NODE: Request(
+                sections=sections, options=["--timeout", f"{limit:g}"], sudo=True
+            )
+        }
+
+        try:
+            targets, collection = _collect_hardware(
+                parsed_args, requests, targets=select_play_targets(parsed_args.limit)
+            )
+        except SelectionError as exc:
+            logger.error(str(exc))
+            return 1
+
+        failed = list(collection.failed)
+        devices = []
+        for target in targets:
+            document = collection.documents.get(target.key)
+            if document is None:
+                continue
+            try:
+                devices.append({"name": target.name, **parse_packages(document)})
+            except PackagesError as exc:
+                failed.append(
+                    {
+                        "name": target.name,
+                        "device_id": target.device_id,
+                        "error": str(exc),
+                    }
+                )
+            except Exception as exc:
+                failed.append(
+                    {
+                        "name": target.name,
+                        "device_id": target.device_id,
+                        "error": f"unparsable output: {type(exc).__name__}: {exc}",
+                    }
+                )
+
+        if parsed_args.format == "json":
+            text = render_json(
+                {
+                    "generated_at": datetime.now(timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                    "devices": devices,
+                    "failed": failed,
+                }
+            )
+        elif parsed_args.format == "prometheus":
+            text = _packages_prometheus(devices, failed)
+        elif parsed_args.format == "csv":
+            text = _packages_csv(devices, columns)
+        else:
+            text = _packages_table(devices, columns)
+        write_output(text, parsed_args.output)
+
+        _warn_failed(failed)
+        if parsed_args.strict and failed:
             return 1

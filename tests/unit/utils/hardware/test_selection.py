@@ -25,7 +25,9 @@ from osism.utils.hardware.selection import (
     build_netbox_query,
     load_inventory_hosts,
     managed_switch_ids,
+    play_group,
     resolve_addresses,
+    select_play_targets,
     select_targets,
 )
 
@@ -618,6 +620,125 @@ def test_load_inventory_hosts_failures(result, message):
     ), patch.object(selection.subprocess, "run", side_effect=[result]):
         with pytest.raises(SelectionError, match=message):
             load_inventory_hosts()
+
+
+@pytest.fixture
+def configuration(tmp_path, monkeypatch):
+    """Return a function that writes the configuration files of the plays."""
+    paths = [tmp_path / "configuration.yml", tmp_path / "generic.yml"]
+    monkeypatch.setattr(selection, "CONFIGURATION_PATHS", [str(p) for p in paths])
+
+    def write(*texts):
+        for path, text in zip(paths, texts):
+            if text is not None:
+                path.write_text(text)
+
+    return write
+
+
+@pytest.mark.parametrize(
+    "texts,expected",
+    [
+        ([], "generic"),
+        (["", "---\n"], "generic"),
+        (["fqdn: example.com\n"], "generic"),
+        (["hosts_default_group: nodes\n"], "nodes"),
+        ([None, "hosts_default_group: nodes\n"], "nodes"),
+        # As in the play, which reads the file of the environment last
+        (["hosts_default_group: a\n", "hosts_default_group: b:!c\n"], "b:!c"),
+        # Tags of Ansible, which a YAML loader does not know
+        (
+            ["token: !vault |\n  $ANSIBLE_VAULT;1.1;AES256\nhosts_default_group: a\n"],
+            "a",
+        ),
+    ],
+)
+def test_play_group(configuration, texts, expected):
+    configuration(*texts)
+
+    assert play_group() == expected
+
+
+@pytest.mark.parametrize(
+    "text,message",
+    [
+        (
+            "hosts_default_group: '{{ group }}'\n",
+            "hosts_default_group is '{{ group }}'",
+        ),
+        # Ansible would load every host of the inventory for these
+        ("hosts_default_group: ''\n", "hosts_default_group is ''"),
+        ("hosts_default_group:\n", "hosts_default_group is None"),
+        ("hosts_default_group: [a, b]\n", r"hosts_default_group is \['a', 'b'\]"),
+        ("a: b: c\n", "Could not read .*configuration.yml: mapping values"),
+    ],
+)
+def test_play_group_is_never_guessed(configuration, inventory, text, message):
+    configuration(text)
+
+    with pytest.raises(SelectionError, match=message):
+        select_play_targets()
+    inventory.assert_not_called()
+
+
+@pytest.fixture
+def play_inventory(configuration):
+    """Evaluate patterns like Ansible, for the groups generic and other."""
+    hosts = {
+        "generic": ["node-0", "node-1", "node-2"],
+        "other": ["node-2", "switch-0"],
+        "all": ["node-0", "node-1", "node-2", "switch-0"],
+        "node-1,switch-0": ["node-1", "switch-0"],
+    }
+    with patch.object(
+        selection, "load_inventory_hosts", side_effect=lambda limit: hosts[limit]
+    ) as load:
+        yield load
+
+
+@pytest.mark.parametrize(
+    "limit,expected",
+    [
+        (None, ["node-0", "node-1", "node-2"]),
+        ("all", ["node-0", "node-1", "node-2"]),
+        ("other", ["node-2"]),
+        ("node-1,switch-0", ["node-1"]),
+    ],
+)
+def test_limit_only_narrows_the_hosts_of_the_play(play_inventory, limit, expected):
+    assert select_play_targets(limit) == [
+        Target(name=name, hostname=name, kind=KIND_NODE) for name in expected
+    ]
+
+
+def test_limit_narrows_the_configured_group(play_inventory, configuration):
+    configuration("hosts_default_group: other\n")
+
+    assert [t.name for t in select_play_targets()] == ["node-2", "switch-0"]
+    assert [t.name for t in select_play_targets("generic")] == ["node-2"]
+
+
+def test_limit_outside_of_the_play_is_an_error(play_inventory):
+    play_inventory.side_effect = lambda limit: {"generic": ["a"], "other": ["b"]}[limit]
+
+    with pytest.raises(
+        SelectionError, match="No host matched generic and the limit other."
+    ):
+        select_play_targets("other")
+
+
+def test_play_without_hosts_is_an_error(play_inventory):
+    play_inventory.side_effect = lambda limit: []
+
+    with pytest.raises(SelectionError, match="No host matched generic.$"):
+        select_play_targets()
+
+
+@pytest.mark.parametrize("limit", ["", " ", ",", ":", " , ", "::"])
+def test_limit_without_a_pattern_is_rejected(play_inventory, limit):
+    with pytest.raises(SelectionError, match="contains no pattern"):
+        select_play_targets(limit)
+    play_inventory.assert_not_called()
 
 
 def test_managed_switch_ids_unions_all_configured_queries():
