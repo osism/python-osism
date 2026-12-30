@@ -41,6 +41,16 @@
         "registry.osism.tech/dockerhub/python"
       ],
       "separateMinorPatch": true
+    },
+    {
+      "description": "The ansible-galaxy manager passes the whole URL of a Git collection to the github-tags datasource, which expects owner/repo and otherwise finds no releases",
+      "matchManagers": [
+        "ansible-galaxy"
+      ],
+      "matchDatasources": [
+        "github-tags"
+      ],
+      "overridePackageName": "{{{replace '^https://github\\.com/' '' packageName}}}"
     }
   ],
   "pip_requirements": {

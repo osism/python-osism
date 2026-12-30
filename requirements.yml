@@ -1,10 +1,21 @@
 ---
+# Install from the Git repositories, not from Ansible Galaxy, so that the
+# image build does not depend on galaxy.ansible.com. ansible-galaxy resolves
+# the dependencies of a collection on Galaxy unless they are listed here too.
 collections:
-  - name: ansible.posix
+  - name: https://github.com/ansible-collections/ansible.posix
+    type: git
     version: 2.2.2
-  - name: ansible.utils
-    version: 6.1.1
-  - name: community.docker
+  - name: https://github.com/ansible-collections/ansible.utils
+    type: git
+    version: v6.1.1
+  - name: https://github.com/ansible-collections/community.docker
+    type: git
     version: 5.4.2
-  - name: netbox.netbox
-    version: 3.24.0
+  # dependency of community.docker
+  - name: https://github.com/ansible-collections/community.library_inventory_filtering
+    type: git
+    version: 1.1.5
+  - name: https://github.com/netbox-community/ansible_modules
+    type: git
+    version: v3.24.0
