@@ -80,10 +80,11 @@ uv pip install --no-cache --system \
   -r /openstack-simple-stress/requirements.txt \
   /src
 
-# install ansible collections
+# install ansible collections; both files list Git repositories only, and
+# --offline fails the build on a missing dependency instead of asking Galaxy
 mkdir -p /ansible/logs
-ansible-galaxy collection install -v -f -r /ansible/requirements.yml -p /usr/share/ansible/collections
-ansible-galaxy collection install -v -f -r /usr/local/lib/python*/site-packages/netbox_manager/requirements.yml -p /usr/share/ansible/collections
+ansible-galaxy collection install -v -f --offline -r /ansible/requirements.yml -p /usr/share/ansible/collections
+ansible-galaxy collection install -v -f --offline -r /usr/local/lib/python*/site-packages/netbox_manager/requirements.yml -p /usr/share/ansible/collections
 ln -s /usr/share/ansible/collections /ansible/collections
 
 # copy image definitions for the openstack-image-manager
