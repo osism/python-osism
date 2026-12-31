@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "b30e852ad20ad3637947fb0edb776a0133720f5829a1595c670e05c2fe764f1a"
+            "sha256": "1ca843cbd46bcb495a9d478255e6819f8241ab2ca75ac1ac8fa420ed300e6d53"
         },
         "pipfile-spec": 6,
         "requires": {},
@@ -1153,12 +1153,12 @@
         },
         "jc": {
             "hashes": [
-                "sha256:0ac2a6a7130dd40635bd328756169803f269941dfc96b241113ba91553626908",
-                "sha256:19fcfa9c3d7ad4261bf9dd4accb4a1038c82902efe2463723fd2a3f163ce1ae9"
+                "sha256:6645a322672d4b8811f9b8ad09665b9463b6f388d5e916e2a2d9fc4b43ba3ec0",
+                "sha256:867a18b4c20749e6771edcb38dbb6c9dd4cbf3ee076145519b66003867ebb544"
             ],
             "index": "pypi",
             "markers": "python_version >= '3.6'",
-            "version": "==1.26.3"
+            "version": "==1.27.0"
         },
         "jinja2": {
             "hashes": [
