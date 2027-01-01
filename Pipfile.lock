@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "fd51c78980956211c191834e3697cc615e6fb1e47477f409dc3debe77dcc9709"
+            "sha256": "e37b705dcb19208765cfe091c011661dec948af7e80d09bb242988a09c44cfc3"
         },
         "pipfile-spec": 6,
         "requires": {},
@@ -2256,11 +2256,11 @@
         },
         "pycparser": {
             "hashes": [
-                "sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e",
-                "sha256:f03387877eab82ce01bbdfd0ba7252ee55a90b1c708d5129e2ce915475cf1db6"
+                "sha256:45f3f62c019d9db141bffdf06f487b8c9407ba655e03e2718ef4e7f9b53b71d0",
+                "sha256:6a1b2214c736bc4a3b63775f12e9294dff7ce84665c25aa1110841aeba0515c3"
             ],
             "markers": "python_version >= '3.11' and implementation_name != 'PyPy'",
-            "version": "==3.12"
+            "version": "==3.13"
         },
         "pydantic": {
             "hashes": [
@@ -2928,12 +2928,12 @@
         },
         "sqlmodel": {
             "hashes": [
-                "sha256:41676bbba97cbf61785a8f157343ccde8b076ba5c122fe94af33a9c27dbe2387",
-                "sha256:f9509419edfcb6fad9fca39ad5daa3ec985f4c1067ea823823f3a98ebf7c34c3"
+                "sha256:aafb69f73c84c2d3a918a4684230dbfd4b35ce4e995255011eab3a2a1bfa6334",
+                "sha256:ec095af022d931f795607aeeba9c19178af88a7f2631530929ad074f88a45e03"
             ],
             "index": "pypi",
             "markers": "python_version >= '3.11'",
-            "version": "==0.0.56"
+            "version": "==0.0.58"
         },
         "stevedore": {
             "hashes": [
