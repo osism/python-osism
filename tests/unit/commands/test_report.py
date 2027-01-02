@@ -33,7 +33,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from osism.commands import report
-from osism.utils.hardware.collect import Collection
+from osism.utils.hardware.collect import Collection, Request
 from osism.utils.hardware.mapping import Endpoint, NetboxInterface
 from osism.utils.hardware.selection import Target
 
@@ -318,13 +318,19 @@ def test_lldp_marks_host_failed_on_invalid_json(capsys, loguru_logs):
 
 
 @contextmanager
-def _lldp_inventory_env(inventory_result):
-    """Let ``report lldp`` select from an inventory, without NetBox."""
+def _inventory_env(inventory_result, nb=None, configuration=()):
+    """Let a hardware report select from an inventory, by default without NetBox.
+
+    Args:
+        configuration: Paths of the configuration files
+    """
     with patch(
         "osism.commands.report.ensure_known_hosts_file", return_value=True
-    ), patch("osism.utils.nb", new=None, create=True), patch(
+    ), patch("osism.utils.nb", new=nb, create=True), patch(
         "osism.utils.hardware.selection.get_inventory_path",
         return_value="/ansible/inventory/hosts.yml",
+    ), patch(
+        "osism.utils.hardware.selection.CONFIGURATION_PATHS", configuration
     ), patch(
         "osism.utils.hardware.selection.subprocess.run",
         side_effect=[inventory_result],
@@ -351,7 +357,7 @@ def test_lldp_returns_nonzero_when_nothing_can_be_selected(
 ):
     cmd, parsed_args = _make(report.Lldp)
 
-    with _lldp_inventory_env(inventory_result) as mocks:
+    with _inventory_env(inventory_result) as mocks:
         result = cmd.take_action(parsed_args)
 
     assert result == 1
@@ -364,7 +370,7 @@ def test_lldp_limit_keeps_selecting_nodes_from_the_inventory():
     parsed_args = cmd.get_parser("test").parse_args(["-l", "compute"])
     inventory = _proc(stdout=json.dumps({"compute": {"hosts": ["host-a", "host-b"]}}))
 
-    with _lldp_inventory_env(inventory) as mocks, patch(
+    with _inventory_env(inventory) as mocks, patch(
         "osism.commands.report.resolve_host_with_fallback",
         side_effect=lambda host: host,
     ):
@@ -587,6 +593,8 @@ def _hardware_env(
     ), patch(
         "osism.commands.report.select_targets", return_value=list(targets)
     ) as select, patch(
+        "osism.commands.report.select_play_targets", return_value=list(targets)
+    ) as select_play, patch(
         "osism.commands.report.resolve_addresses"
     ) as resolve, patch(
         "osism.commands.report.collect", return_value=collection
@@ -606,6 +614,7 @@ def _hardware_env(
     ):
         yield SimpleNamespace(
             select=select,
+            select_play=select_play,
             resolve=resolve,
             collect=collect,
             fetch=fetch,
@@ -2255,3 +2264,438 @@ def test_lldp_strict_counts_inventory_hosts_missing_in_netbox_as_not_checked(
     result, _, _ = run()
 
     assert result is None
+
+
+# ---------------------------------------------------------------------------
+# report packages
+# ---------------------------------------------------------------------------
+
+NODE_0 = _target("testbed-node-0", "node")
+NODE_1 = _target("testbed-node-1", "node")
+PENDING = _document("linux-packages.json")
+METALBOX = _document("linux-packages-metalbox.json")
+UP_TO_DATE = {
+    **PENDING,
+    "apt_upgrade": _ok(
+        "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n"
+    ),
+    "apt_versions": None,
+    "reboot_required": False,
+}
+UNREACHABLE = {
+    **PENDING,
+    "apt_update": {
+        "rc": 100,
+        "out": "",
+        "err": "E: Failed to fetch http://192.0.2.1/ubuntu/dists/stable/InRelease",
+    },
+}
+
+
+def _packages(argv, documents, **kwargs):
+    """Run ``report packages`` on two nodes, with the given documents by name."""
+    with patch("osism.commands.report.utils.check_task_lock_and_exit") as lock:
+        result, mocks = _run(
+            report.Packages, argv, [NODE_0, NODE_1], documents, **kwargs
+        )
+    mocks.lock = lock
+    return result, mocks
+
+
+@contextmanager
+def _play_env(hosts, configuration=()):
+    """Let ``report packages`` select from an inventory.
+
+    Args:
+        hosts: Hosts Ansible finds, per pattern
+        configuration: Paths of the configuration files
+    """
+
+    def run(command, **kwargs):
+        found = hosts[command[command.index("--limit") + 1]]
+        return _proc(stdout=json.dumps({"group": {"hosts": found}}))
+
+    # NetBox is configured, and knows none of the hosts
+    nb = MagicMock()
+    nb.dcim.devices.filter.return_value = []
+    with _inventory_env(None, nb, configuration) as mocks, patch(
+        "osism.commands.report.resolve_host_with_fallback",
+        side_effect=lambda host: host,
+    ):
+        mocks.run.side_effect = run
+        yield mocks
+    assert nb.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "argv,expected",
+    [
+        ([], ["host-a", "host-b"]),
+        (["--limit", "all"], ["host-a", "host-b"]),
+        (["-l", "host-b,host-c"], ["host-b"]),
+    ],
+)
+def test_packages_queries_the_hosts_of_the_play(argv, expected):
+    cmd = report.Packages(MagicMock(), MagicMock())
+    parsed_args = cmd.get_parser("test").parse_args(["--no-refresh", *argv])
+    hosts = {
+        "generic": ["host-a", "host-b"],
+        "all": ["host-a", "host-b", "host-c"],
+        "host-b,host-c": ["host-b", "host-c"],
+    }
+
+    with _play_env(hosts) as mocks:
+        cmd.take_action(parsed_args)
+
+    targets = mocks.collect.call_args.args[0]
+    assert [(t.name, t.kind) for t in targets] == [(name, "node") for name in expected]
+
+
+def test_packages_honours_the_configured_group(tmp_path):
+    cmd = report.Packages(MagicMock(), MagicMock())
+    parsed_args = cmd.get_parser("test").parse_args(["--no-refresh"])
+    path = tmp_path / "configuration.yml"
+    path.write_text("hosts_default_group: compute\n")
+
+    with _play_env({"compute": ["host-c"]}, [str(path)]) as mocks:
+        cmd.take_action(parsed_args)
+
+    assert [t.name for t in mocks.collect.call_args.args[0]] == ["host-c"]
+
+
+@pytest.mark.parametrize("limit", ["", " ", ","])
+def test_packages_blank_limit_queries_nothing(limit, loguru_logs):
+    cmd = report.Packages(MagicMock(), MagicMock())
+    parsed_args = cmd.get_parser("test").parse_args(["--no-refresh", "-l", limit])
+
+    with _play_env({}) as mocks:
+        result = cmd.take_action(parsed_args)
+
+    assert result == 1
+    mocks.run.assert_not_called()
+    mocks.collect.assert_not_called()
+    assert _logged(loguru_logs, "ERROR", f"The limit {limit!r} contains no pattern.")
+
+
+def test_packages_without_matching_host(loguru_logs):
+    cmd = report.Packages(MagicMock(), MagicMock())
+    parsed_args = cmd.get_parser("test").parse_args(["--no-refresh", "-l", "nothing"])
+
+    # Ansible only warns about a pattern that matches no host
+    with _play_env({"generic": ["host-a"], "nothing": []}) as mocks:
+        result = cmd.take_action(parsed_args)
+
+    assert result == 1
+    mocks.collect.assert_not_called()
+    assert _logged(
+        loguru_logs, "ERROR", "No host matched generic and the limit nothing."
+    )
+
+
+@pytest.mark.parametrize(
+    "inventory_result,message",
+    [
+        (_proc(returncode=1), "Error loading inventory."),
+        (
+            subprocess.TimeoutExpired(cmd="ansible-inventory", timeout=30),
+            "Timeout loading inventory.",
+        ),
+    ],
+)
+def test_packages_inventory_errors(inventory_result, message, loguru_logs):
+    cmd = report.Packages(MagicMock(), MagicMock())
+    parsed_args = cmd.get_parser("test").parse_args(["--no-refresh"])
+
+    with _inventory_env(inventory_result, MagicMock()) as mocks:
+        result = cmd.take_action(parsed_args)
+
+    assert result == 1
+    assert mocks.run.call_args.kwargs["timeout"] == 30
+    mocks.collect.assert_not_called()
+    assert _logged(loguru_logs, "ERROR", message)
+
+
+@pytest.mark.parametrize(
+    "argv,sections",
+    [([], ["apt_update", "packages"]), (["--no-refresh"], ["packages"])],
+)
+def test_packages_refreshes_unless_told_otherwise(argv, sections):
+    _, mocks = _packages(argv, {"testbed-node-0": PENDING})
+
+    # A first refresh alone may take longer than the 60 seconds of the others
+    assert mocks.collect.call_args.kwargs["timeout"] == 300
+    assert mocks.collect.call_args.args[1] == {
+        "node": Request(sections=sections, options=["--timeout", "270"], sudo=True)
+    }
+
+
+def test_packages_timeout_reaches_the_commands_on_the_node():
+    _, mocks = _packages(["--timeout", "1200"], {"testbed-node-0": PENDING})
+
+    assert mocks.collect.call_args.kwargs["timeout"] == 1200
+    request = mocks.collect.call_args.args[1]["node"]
+    assert request.options == ["--timeout", "1080"]
+
+
+def test_packages_help_names_the_refresh():
+    parser = report.Packages(MagicMock(), MagicMock()).get_parser("test")
+
+    assert (
+        "Updates the package index of the nodes first, unless --no-refresh is given."
+        in " ".join(parser.format_help().split())
+    )
+
+
+def test_packages_refresh_honours_the_task_lock(loguru_logs):
+    cmd = report.Packages(MagicMock(), MagicMock())
+    parsed_args = cmd.get_parser("test").parse_args([])
+    lock = {"locked": True, "user": "dragon", "timestamp": "2026-12-28T10:00:00Z"}
+
+    with _hardware_env([NODE_0], {}) as mocks, patch(
+        "osism.utils.is_task_locked", return_value=lock
+    ), pytest.raises(SystemExit) as exit_info:
+        cmd.take_action(parsed_args)
+
+    assert exit_info.value.code == 1
+    mocks.collect.assert_not_called()
+    assert _logged(loguru_logs, "ERROR", "Tasks are currently locked by dragon")
+
+
+def test_packages_no_refresh_ignores_the_task_lock(capsys):
+    result, mocks = _packages(["--no-refresh"], {"testbed-node-0": PENDING})
+
+    assert result is None
+    mocks.lock.assert_not_called()
+    assert "testbed-node-0: 2 pending" in capsys.readouterr().out
+
+    _, mocks = _packages([], {"testbed-node-0": PENDING})
+    mocks.lock.assert_called_once_with()
+
+
+@pytest.mark.parametrize("name", ["table", "csv", "json", "prometheus"])
+def test_packages_failed_node_is_never_up_to_date(name, capsys, loguru_logs):
+    documents = {"testbed-node-0": UNREACHABLE, "testbed-node-1": UP_TO_DATE}
+    error = f"apt-get update: {UNREACHABLE['apt_update']['err']}"
+
+    result, _ = _packages(["--format", name], documents)
+
+    assert not result
+    out = capsys.readouterr().out
+    if name == "json":
+        document = _strict_json(out)
+        assert document["failed"] == [
+            {"name": "testbed-node-0", "device_id": None, "error": error}
+        ]
+        assert [d["name"] for d in document["devices"]] == ["testbed-node-1"]
+    elif name == "prometheus":
+        assert [line for line in out.splitlines() if "testbed-node-0" in line] == [
+            'osism_packages_query_success{node="testbed-node-0"} 0'
+        ]
+        assert 'osism_packages_query_success{node="testbed-node-1"} 1' in out
+    else:
+        assert "testbed-node-0" not in out
+        assert "testbed-node-1" in out
+    assert _logged(
+        loguru_logs,
+        "WARNING",
+        f"Failed to query 1 device(s): testbed-node-0 ({error})",
+    )
+
+
+def test_packages_unparsable_document_is_a_failed_device(loguru_logs):
+    garbage = {**PENDING, "apt_upgrade": {"rc": 0, "out": 42, "err": ""}}
+
+    result, _ = _packages(["--strict"], {"testbed-node-0": garbage})
+
+    assert result == 1
+    assert _logged(
+        loguru_logs, "WARNING", "testbed-node-0 (unparsable output: AttributeError: "
+    )
+
+
+def test_packages_strict(loguru_logs):
+    failed = [{"name": "testbed-node-1", "error": "timeout"}]
+    documents = {"testbed-node-0": PENDING}
+
+    result, _ = _packages([], documents, failed=failed)
+    assert not result
+    assert _logged(
+        loguru_logs, "WARNING", "Failed to query 1 device(s): testbed-node-1 (timeout)"
+    )
+
+    result, _ = _packages(["--strict"], documents, failed=failed)
+    assert result == 1
+
+    # Pending updates are what the report is for, and no failure
+    result, _ = _packages(["--strict"], documents)
+    assert not result
+
+
+def test_packages_table_has_a_block_per_node(capsys):
+    _packages([], {"testbed-node-0": PENDING, "testbed-node-1": UP_TO_DATE})
+
+    first, second, footer = capsys.readouterr().out.rstrip("\n").split("\n\n")
+    heading, _, header, _, *rows, _ = first.splitlines()
+    assert heading == "testbed-node-0: 2 pending, 1 security, reboot required"
+    cells = [[cell.strip() for cell in row.split("|")[1:-1]] for row in (header, *rows)]
+    assert cells == [
+        ["Package", "Action", "Installed", "Candidate", "Security"],
+        [
+            "containerd.io",
+            "keep",
+            "2.4.2-1~ubuntu.24.04~noble",
+            "2.4.3-1~ubuntu.24.04~noble",
+            "no",
+        ],
+        ["linux-image-6.8.0-163-generic", "install", "", "6.8.0-163.163", "no"],
+        ["linux-libc-dev", "upgrade", "6.8.0-151.151", "6.8.0-163.163", "yes"],
+        ["python3-toml", "remove", "0.10.2-1", "", "no"],
+    ]
+    assert second == "testbed-node-1: 0 pending, 0 security, no reboot required"
+    date, *counts = footer.splitlines()
+    assert date.startswith("Date: ")
+    assert counts == [
+        "Nodes: 2",
+        "Nodes with pending updates: 1",
+        "Nodes that require a reboot: 1",
+    ]
+
+
+def test_packages_table_without_nodes(capsys):
+    failed = [{"name": "testbed-node-0", "error": "timeout"}]
+
+    _packages([], {}, failed=failed)
+
+    date, *counts = capsys.readouterr().out.splitlines()
+    assert date.startswith("Date: ")
+    assert counts == [
+        "Nodes: 0",
+        "Nodes with pending updates: 0",
+        "Nodes that require a reboot: 0",
+    ]
+
+
+def test_packages_unknown_security_is_never_zero(capsys):
+    documents = {"testbed-node-1": METALBOX}
+
+    _packages([], documents)
+    heading, _, _, _, held, upgrade, *_ = capsys.readouterr().out.splitlines()
+    assert heading == "testbed-node-1: 1 pending, n/a security, no reboot required"
+    for row in (held, upgrade):
+        assert row.split("|")[-2].strip() == "n/a"
+
+    _packages(["--format", "csv"], documents)
+    rows = list(csv.DictReader(io.StringIO(capsys.readouterr().out)))
+    assert [(row["package"], row["security"]) for row in rows] == [
+        ("containerd.io", "n/a"),
+        ("linux-libc-dev", "n/a"),
+    ]
+
+
+def test_packages_csv_lists_every_node(capsys):
+    header = "node,package,action,installed,candidate,security,reboot_required"
+
+    _packages(
+        ["--format", "csv"],
+        {"testbed-node-0": PENDING, "testbed-node-1": UP_TO_DATE},
+    )
+    assert capsys.readouterr().out.splitlines() == [
+        header,
+        "testbed-node-0,containerd.io,keep,2.4.2-1~ubuntu.24.04~noble,2.4.3-1~ubuntu.24.04~noble,no,yes",
+        "testbed-node-0,linux-image-6.8.0-163-generic,install,,6.8.0-163.163,no,yes",
+        "testbed-node-0,linux-libc-dev,upgrade,6.8.0-151.151,6.8.0-163.163,yes,yes",
+        "testbed-node-0,python3-toml,remove,0.10.2-1,,no,yes",
+        "testbed-node-1,,,,,,no",
+    ]
+
+    failed = [{"name": "testbed-node-0", "error": "timeout"}]
+    _packages(["--format", "csv"], {}, failed=failed)
+    assert capsys.readouterr().out.splitlines() == [header]
+
+
+def test_packages_json(capsys):
+    _packages(["--format", "json"], {"testbed-node-0": PENDING})
+
+    document = _strict_json(capsys.readouterr().out)
+    assert list(document) == ["generated_at", "devices", "failed"]
+    assert document["generated_at"].endswith("Z")
+    assert document["failed"] == []
+    (device,) = document["devices"]
+    assert list(device) == [
+        "name",
+        "reboot_required",
+        "pending",
+        "pending_security",
+        "packages",
+    ]
+    assert (device["name"], device["pending"], device["pending_security"]) == (
+        "testbed-node-0",
+        2,
+        1,
+    )
+    assert device["packages"][2] == {
+        "name": "linux-libc-dev",
+        "action": "upgrade",
+        "installed": "6.8.0-151.151",
+        "candidate": "6.8.0-163.163",
+        "security": True,
+    }
+
+    failed = [{"name": "testbed-node-0", "error": "timeout"}]
+    _packages(["--format", "json"], {}, failed=failed)
+    document = _strict_json(capsys.readouterr().out)
+    assert (document["devices"], document["failed"]) == ([], failed)
+
+
+def test_packages_prometheus_on_stdout_is_one_document(capsys):
+    _packages(
+        ["--format", "prometheus"],
+        {"testbed-node-0": PENDING, "testbed-node-1": METALBOX},
+        failed=[{"name": "testbed-node-2", "error": "timeout"}],
+    )
+
+    assert capsys.readouterr().out.splitlines() == [
+        "# HELP osism_packages_pending Packages the next package upgrade would "
+        "install or upgrade.",
+        "# TYPE osism_packages_pending gauge",
+        'osism_packages_pending{node="testbed-node-0"} 2',
+        'osism_packages_pending{node="testbed-node-1"} 1',
+        "# HELP osism_packages_pending_security Pending packages that are "
+        "security updates.",
+        "# TYPE osism_packages_pending_security gauge",
+        'osism_packages_pending_security{node="testbed-node-0"} 1',
+        "# HELP osism_packages_query_success Whether the node could be queried, "
+        "1 or 0. Without success it has no other sample.",
+        "# TYPE osism_packages_query_success gauge",
+        'osism_packages_query_success{node="testbed-node-0"} 1',
+        'osism_packages_query_success{node="testbed-node-1"} 1',
+        'osism_packages_query_success{node="testbed-node-2"} 0',
+    ]
+
+
+@pytest.mark.parametrize("name", ["json", "prometheus"])
+@pytest.mark.parametrize("argv", [["--column", "Package"], ["--long"]])
+def test_packages_refuses_columns_without_a_table(name, argv, loguru_logs):
+    result, mocks = _packages(["--format", name, *argv], {"testbed-node-0": PENDING})
+
+    assert result == 1
+    mocks.lock.assert_not_called()
+    mocks.select_play.assert_not_called()
+    mocks.collect.assert_not_called()
+    assert _logged(
+        loguru_logs,
+        "ERROR",
+        "--column and --long only apply to the table and CSV formats",
+    )
+
+
+def test_packages_is_registered_as_a_command():
+    import configparser
+
+    config = configparser.ConfigParser()
+    config.read(Path(__file__).parents[3] / "setup.cfg")
+
+    assert (
+        "report packages = osism.commands.report:Packages"
+        in config["options.entry_points"]["osism.commands"]
+    )

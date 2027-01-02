@@ -13,11 +13,14 @@ the `parse_*` modules.
 | `linux-82599.json` | captured | Node with an Intel 82599ES (`ixgbe`) on 10G, cabled with 25G passive copper cables, and the USB host interface of its BMC |
 | `sonic-enterprise.json` | captured | Accton AS7726-32X with Enterprise SONiC 4.5.2: QSFP28 cages broken out into 4x25G and 4x10G with passive copper cables, 100G SR4 optics with diagnostics, empty cages. Keys of `LLDP_ENTRY_TABLE` with the MAC address of the neighbour |
 | `sonic-enterprise-4.4.json` | captured | The second leaf of the same pair with Enterprise SONiC 4.4.1. Keys of `LLDP_ENTRY_TABLE` without MAC address |
+| `linux-packages-noble.json` | captured | Ubuntu 24.04 with apt 2.8.4 and pending updates from the Ubuntu archive: a new kernel, and libraries that are no longer required, one of them with an upgrade available. A container, see below |
 | `linux-mellanox.json` | synthetic | Node with a bond, an optical module with diagnostics and an empty cage |
 | `sonic-synthetic.json` | synthetic | Switch `leaf-1a`, the cable peer of `linux-mellanox.json` in the tests of the report commands |
 | `linux-intel.json` | synthetic | Node with a multi-lane optical module and a CMIS module |
 | `linux-broadcom.json` | synthetic | Node without `lspci`, `devlink` and `lldpctl` |
 | `linux-mellanox-vf-ib.json` | synthetic | Node with SR-IOV virtual functions and an InfiniBand port |
+| `linux-packages.json` | synthetic | Node with pending updates from the Ubuntu and Docker repositories: a new kernel, a security update replaced by a newer regular one, a package on hold and one that is no longer required |
+| `linux-packages-metalbox.json` | synthetic | Node whose only package repository is the mirror of a Metalbox, with the one suite `stable` |
 | `sonic-community.json` | synthetic | Switch with the field names of community SONiC, a CMIS module, and without version file, EEPROM table and firmware status |
 
 ### Captured files
@@ -38,11 +41,19 @@ then changed in two ways:
 Vendor names, part numbers, firmware versions, key names and the structure
 of the output are as captured.
 
+`linux-packages-noble.json` does not come from a deployment.
+`osism report packages --dump-raw` collected it on 2026-12-30 over SSH from a
+container of the image `ubuntu:24.04`, and only the host name is replaced. The
+container had the kernels 6.8.0-151 and 6.8.0-155, the version of the running
+one, and the libraries of a removed `curl`. The option
+`APT::Install-Recommends` was off to keep the list short.
+
 ### Synthetic files
 
 A synthetic file was written by hand from the documented output formats of
 the tools involved (`ip -j link`, `ethtool`, `lldpctl -f json`,
-`sonic-db-dump`). Host names, MAC addresses and serial numbers are made up.
+`sonic-db-dump`, `apt-get -s`, `apt-cache policy`). Host names, MAC addresses
+and serial numbers are made up.
 It covers what no capture exists for yet, and is only as good as that
 documentation.
 

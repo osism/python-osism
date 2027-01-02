@@ -1,0 +1,33 @@
+{
+  "apt_policy": {
+    "err": "",
+    "out": "Package files:\n 100 /var/lib/dpkg/status\n     release a=now\n 500 https://download.docker.com/linux/ubuntu noble/stable amd64 Packages\n     release o=Docker,a=noble,l=Docker CE,c=stable,b=amd64\n     origin download.docker.com\n 500 http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages\n     release v=24.04,o=Ubuntu,a=noble-security,n=noble,l=Ubuntu,c=main,b=amd64\n     origin security.ubuntu.com\n 500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages\n     release v=24.04,o=Ubuntu,a=noble-updates,n=noble,l=Ubuntu,c=main,b=amd64\n     origin archive.ubuntu.com\n 500 http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages\n     release v=24.04,o=Ubuntu,a=noble,n=noble,l=Ubuntu,c=universe,b=amd64\n     origin archive.ubuntu.com\nPinned packages:\n",
+    "rc": 0
+  },
+  "apt_update": {
+    "err": "",
+    "out": "Hit:1 https://download.docker.com/linux/ubuntu noble InRelease\nHit:2 http://archive.ubuntu.com/ubuntu noble InRelease\nGet:3 http://archive.ubuntu.com/ubuntu noble-updates InRelease [126 kB]\nHit:4 http://security.ubuntu.com/ubuntu noble-security InRelease\nFetched 126 kB in 1s (201 kB/s)\nReading package lists...\n",
+    "rc": 0
+  },
+  "apt_upgrade": {
+    "err": "",
+    "out": "Reading package lists...\nBuilding dependency tree...\nReading state information...\nCalculating upgrade...\nThe following package was automatically installed and is no longer required:\n   python3-toml (0.10.2-1)\nUse 'apt autoremove' to remove it.\nThe following NEW packages will be installed:\n   linux-image-6.8.0-163-generic (6.8.0-163.163)\nThe following packages have been kept back:\n   containerd.io (2.4.2-1~ubuntu.24.04~noble => 2.4.3-1~ubuntu.24.04~noble)\nThe following packages will be upgraded:\n   linux-libc-dev (6.8.0-151.151 => 6.8.0-163.163)\n1 upgraded, 1 newly installed, 0 to remove and 1 not upgraded.\nInst linux-image-6.8.0-163-generic (6.8.0-163.163 Ubuntu:24.04/noble-updates [amd64])\nInst linux-libc-dev [6.8.0-151.151] (6.8.0-163.163 Ubuntu:24.04/noble-updates [amd64])\nConf linux-image-6.8.0-163-generic (6.8.0-163.163 Ubuntu:24.04/noble-updates [amd64])\n",
+    "rc": 0
+  },
+  "apt_versions": {
+    "err": "",
+    "out": "containerd.io:\n  Installed: 2.4.2-1~ubuntu.24.04~noble\n  Candidate: 2.4.3-1~ubuntu.24.04~noble\n  Version table:\n     2.4.3-1~ubuntu.24.04~noble 500\n        500 https://download.docker.com/linux/ubuntu noble/stable amd64 Packages\n *** 2.4.2-1~ubuntu.24.04~noble 500\n        500 https://download.docker.com/linux/ubuntu noble/stable amd64 Packages\n        100 /var/lib/dpkg/status\nlinux-image-6.8.0-163-generic:\n  Installed: (none)\n  Candidate: 6.8.0-163.163\n  Version table:\n     6.8.0-163.163 500\n        500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages\nlinux-libc-dev:\n  Installed: 6.8.0-151.151\n  Candidate: 6.8.0-163.163\n  Version table:\n     6.8.0-163.163 500\n        500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages\n     6.8.0-155.155 500\n        500 http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages\n *** 6.8.0-151.151 100\n        100 /var/lib/dpkg/status\npython3-toml:\n  Installed: 0.10.2-1\n  Candidate: 0.10.2-1\n  Version table:\n *** 0.10.2-1 500\n        500 http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages\n        100 /var/lib/dpkg/status\n",
+    "rc": 0
+  },
+  "collector": "linux",
+  "hostname": "testbed-node-0",
+  "ports": {
+    "ens3": {}
+  },
+  "reboot_required": true,
+  "sections": [
+    "apt_update",
+    "packages"
+  ],
+  "version": 1
+}

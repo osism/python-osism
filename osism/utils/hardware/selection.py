@@ -15,11 +15,13 @@ collection can run in worker threads without touching the NetBox session.
 from dataclasses import dataclass, field
 import fnmatch
 import json
+import re
 import subprocess
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Union
 
 from loguru import logger
+import yaml
 
 from osism import settings
 from osism.utils.inventory import get_hosts_from_inventory, get_inventory_path
@@ -28,6 +30,12 @@ KIND_NODE = "node"
 KIND_SWITCH = "switch"
 
 INVENTORY_PATH = "/ansible/inventory/hosts.yml"
+# Read by every generic play. The later file wins.
+CONFIGURATION_PATHS = (
+    "/opt/configuration/environments/configuration.yml",
+    "/opt/configuration/environments/generic/configuration.yml",
+)
+DEFAULT_PLAY_GROUP = "generic"
 DEFAULT_SWITCH_USER = "admin"
 DEFAULT_STATUS = "active"
 
@@ -249,6 +257,82 @@ def load_inventory_hosts(limit: Optional[str] = None) -> List[str]:
         raise SelectionError("Could not parse inventory.")
 
     return get_hosts_from_inventory(data)
+
+
+class _ConfigurationLoader(yaml.SafeLoader):
+    """YAML loader that reads a value with a tag of Ansible, ``!vault``, as None."""
+
+
+_ConfigurationLoader.add_multi_constructor("!", lambda loader, suffix, node: None)
+
+
+def play_group() -> str:
+    """Return the hosts pattern of the generic plays, without a limit.
+
+    The plays run on ``hosts_default_group|default('generic')``. Ansible
+    evaluates that before it knows a host, so only the configuration files
+    can set the variable, and not the inventory. A value given to a single
+    play with ``-e`` is not known here.
+
+    Raises:
+        SelectionError: A file could not be read, or the value is no plain
+            pattern
+    """
+    group: Any = DEFAULT_PLAY_GROUP
+    for path in CONFIGURATION_PATHS:
+        try:
+            with open(path) as handle:
+                configuration = yaml.load(handle, Loader=_ConfigurationLoader)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            raise SelectionError(f"Could not read {path}: {exc}")
+        if isinstance(configuration, dict):
+            group = configuration.get("hosts_default_group", group)
+
+    if not isinstance(group, str) or "{{" in group or not _has_pattern(group):
+        raise SelectionError(
+            f"hosts_default_group is {group!r}, expected an Ansible pattern"
+        )
+    return group
+
+
+def _has_pattern(limit: str) -> bool:
+    """Return whether a limit names anything.
+
+    Ansible takes a limit of nothing but separators for no limit at all.
+    """
+    return re.search(r"[^\s,:]", limit) is not None
+
+
+def select_play_targets(limit: Optional[str] = None) -> List[Target]:
+    """Return the nodes a generic play runs on, as ``ansible-playbook`` does.
+
+    A limit only narrows the hosts of the play. Host list and limit are
+    evaluated on their own and intersected here, because a pattern that joins
+    them, ``<limit>:&<group>``, only applies the group to the last part of a
+    limit with commas.
+
+    The nodes come from the inventory alone, because a play also runs on
+    hosts without an active NetBox device.
+
+    Raises:
+        SelectionError: The limit is blank, the hosts could not be loaded, or
+            no host is left
+    """
+    if limit is not None and not _has_pattern(limit):
+        raise SelectionError(f"The limit {limit!r} contains no pattern.")
+
+    group = play_group()
+    hosts = load_inventory_hosts(group)
+    if limit is not None:
+        limited = set(load_inventory_hosts(limit))
+        hosts = [host for host in hosts if host in limited]
+    if not hosts:
+        where = f" and the limit {limit}" if limit is not None else ""
+        raise SelectionError(f"No host matched {group}{where}.")
+
+    return [Target(name=host, hostname=host, kind=KIND_NODE) for host in hosts]
 
 
 def managed_switch_ids(nb) -> Set[int]:

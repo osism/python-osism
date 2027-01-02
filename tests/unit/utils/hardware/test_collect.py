@@ -61,6 +61,15 @@ def test_collection_arguments():
     assert (args.parallel, args.timeout, args.dump_raw) == (4, 2.5, "/tmp/capture")
 
 
+def test_collection_arguments_with_another_timeout():
+    parser = argparse.ArgumentParser()
+    add_collection_arguments(parser, timeout=300)
+
+    assert parser.parse_args([]).timeout == 300
+    assert parser.parse_args(["--timeout", "2.5"]).timeout == 2.5
+    assert "(default: 300)" in " ".join(parser.format_help().split())
+
+
 def test_remote_command_quotes_arguments_and_adds_sudo():
     assert remote_command(Request(sections=["ports"])) == "python3 - --sections ports"
     assert (

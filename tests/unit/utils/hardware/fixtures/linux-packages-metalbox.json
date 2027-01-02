@@ -1,0 +1,33 @@
+{
+  "apt_policy": {
+    "err": "",
+    "out": "Package files:\n 100 /var/lib/dpkg/status\n     release a=now\n 500 http://metalbox/ubuntu-noble stable/main amd64 Packages\n     release o=Local Mirror,a=stable,n=stable,l=Local Mirror,c=main,b=amd64\n     origin metalbox\nPinned packages:\n",
+    "rc": 0
+  },
+  "apt_update": {
+    "err": "",
+    "out": "Hit:1 http://metalbox/ubuntu-noble stable InRelease\nReading package lists...\n",
+    "rc": 0
+  },
+  "apt_upgrade": {
+    "err": "",
+    "out": "Reading package lists...\nBuilding dependency tree...\nReading state information...\nCalculating upgrade...\nThe following packages have been kept back:\n   containerd.io (2.4.2-1~ubuntu.24.04~noble => 2.4.3-1~ubuntu.24.04~noble)\nThe following packages will be upgraded:\n   linux-libc-dev (6.8.0-155.155 => 6.8.0-163.163)\n1 upgraded, 0 newly installed, 0 to remove and 1 not upgraded.\nInst linux-libc-dev [6.8.0-155.155] (6.8.0-163.163 Local Mirror:stable [amd64])\nConf linux-libc-dev (6.8.0-163.163 Local Mirror:stable [amd64])\n",
+    "rc": 0
+  },
+  "apt_versions": {
+    "err": "",
+    "out": "containerd.io:\n  Installed: 2.4.2-1~ubuntu.24.04~noble\n  Candidate: 2.4.3-1~ubuntu.24.04~noble\n  Version table:\n     2.4.3-1~ubuntu.24.04~noble 500\n        500 http://metalbox/ubuntu-noble stable/main amd64 Packages\n *** 2.4.2-1~ubuntu.24.04~noble 100\n        100 /var/lib/dpkg/status\nlinux-libc-dev:\n  Installed: 6.8.0-155.155\n  Candidate: 6.8.0-163.163\n  Version table:\n     6.8.0-163.163 500\n        500 http://metalbox/ubuntu-noble stable/main amd64 Packages\n *** 6.8.0-155.155 100\n        100 /var/lib/dpkg/status\n",
+    "rc": 0
+  },
+  "collector": "linux",
+  "hostname": "testbed-node-1",
+  "ports": {
+    "ens3": {}
+  },
+  "reboot_required": false,
+  "sections": [
+    "apt_update",
+    "packages"
+  ],
+  "version": 1
+}

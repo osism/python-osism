@@ -6,11 +6,15 @@ import argparse
 import csv
 import io
 import json
+import os
+import stat
 
 import pytest
 
 from osism.utils.hardware.render import (
+    FORMATS,
     Column,
+    Metric,
     RenderError,
     add_output_arguments,
     cell,
@@ -18,6 +22,7 @@ from osism.utils.hardware.render import (
     output_columns,
     render_csv,
     render_json,
+    render_prometheus,
     render_table,
     select_columns,
     sort_rows,
@@ -75,6 +80,21 @@ def test_output_arguments():
         parser.parse_args(["--format", "yaml"])
 
 
+def test_output_arguments_with_further_formats():
+    parser = argparse.ArgumentParser()
+    add_output_arguments(parser, [*FORMATS, "prometheus"])
+
+    assert parser.parse_args([]).format == "table"
+    for name in ("table", "csv", "json", "prometheus"):
+        assert parser.parse_args(["--format", name]).format == name
+
+    # The other reports have no metrics
+    parser = argparse.ArgumentParser()
+    add_output_arguments(parser)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--format", "prometheus"])
+
+
 def test_default_columns_and_long():
     assert [c.key for c in select_columns(COLUMNS)] == [
         "device_name",
@@ -110,7 +130,7 @@ def test_no_valid_column_is_an_error():
 
 def _output_args(*argv):
     parser = argparse.ArgumentParser()
-    add_output_arguments(parser)
+    add_output_arguments(parser, [*FORMATS, "prometheus"])
     return parser.parse_args(list(argv))
 
 
@@ -120,17 +140,19 @@ def test_output_columns_of_table_and_csv():
     assert output_columns(COLUMNS, _output_args("--column", "Vendor")) == [COLUMNS[2]]
 
 
-def test_json_has_no_columns():
-    assert output_columns(COLUMNS, _output_args("--format", "json")) is None
+@pytest.mark.parametrize("name", ["json", "prometheus"])
+def test_json_and_prometheus_have_no_columns(name):
+    assert output_columns(COLUMNS, _output_args("--format", name)) is None
 
 
+@pytest.mark.parametrize("name", ["json", "prometheus"])
 @pytest.mark.parametrize(
     "argv",
     [["--column", "Vendor"], ["--column", "bogus"], ["--long"]],
 )
-def test_json_rejects_column_selection(argv):
+def test_json_and_prometheus_reject_column_selection(argv, name):
     with pytest.raises(RenderError, match="only apply to the table and CSV"):
-        output_columns(COLUMNS, _output_args("--format", "json", *argv))
+        output_columns(COLUMNS, _output_args("--format", name, *argv))
 
 
 def test_flatten_joins_nested_keys():
@@ -237,6 +259,45 @@ def test_render_json_refuses_what_json_cannot_express(value):
         render_json({"rx_power": value})
 
 
+METRICS = [
+    Metric("osism_packages_pending", "Pending packages.", "pending"),
+    Metric("osism_packages_pending_security", "Security updates.", "pending_security"),
+]
+
+
+def test_render_prometheus():
+    devices = [
+        {"name": "testbed-node-0", "pending": 12, "pending_security": 1},
+        {"name": "testbed-node-1", "pending": 0, "pending_security": None},
+    ]
+
+    assert render_prometheus(devices, METRICS).splitlines() == [
+        "# HELP osism_packages_pending Pending packages.",
+        "# TYPE osism_packages_pending gauge",
+        'osism_packages_pending{node="testbed-node-0"} 12',
+        'osism_packages_pending{node="testbed-node-1"} 0',
+        "# HELP osism_packages_pending_security Security updates.",
+        "# TYPE osism_packages_pending_security gauge",
+        'osism_packages_pending_security{node="testbed-node-0"} 1',
+    ]
+
+
+def test_render_prometheus_without_devices():
+    assert render_prometheus([], METRICS[:1]).splitlines() == [
+        "# HELP osism_packages_pending Pending packages.",
+        "# TYPE osism_packages_pending gauge",
+    ]
+
+
+@pytest.mark.parametrize(
+    "name,expected", [('a"b', r"a\"b"), ("a\\b", r"a\\b"), ("a\nb", r"a\nb")]
+)
+def test_render_prometheus_escapes_label_values(name, expected):
+    text = render_prometheus([{"name": name, "pending": 1}], METRICS[:1])
+
+    assert text.splitlines()[-1] == f'osism_packages_pending{{node="{expected}"}} 1'
+
+
 def test_write_output_prints_to_stdout(capsys):
     write_output("report")
 
@@ -253,3 +314,85 @@ def test_write_output_writes_a_file_and_keeps_stdout_clean(
     assert path.read_text() == "a,b\n1,2\n"
     assert capsys.readouterr().out == ""
     assert _has_log(loguru_logs, "INFO", f"Report written to {path}")
+
+
+def test_write_output_replaces_the_file_in_one_step(tmp_path, monkeypatch):
+    path = tmp_path / "osism.prom"
+    path.write_text("old\n")
+    replace = os.replace
+    seen = []
+
+    def spy(source, target):
+        # What a reader finds right before the new file takes its place
+        seen.append((path.read_text(), sorted(p.name for p in tmp_path.iterdir())))
+        assert os.path.dirname(source) == str(tmp_path)
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", spy)
+    write_output("new", str(path))
+
+    ((content, names),) = seen
+    assert content == "old\n"
+    assert len(names) == 2
+    assert [name for name in names if name.endswith(".prom")] == ["osism.prom"]
+    assert path.read_text() == "new\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["osism.prom"]
+
+
+def _mode(path):
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_write_output_keeps_the_file_readable(tmp_path):
+    path = tmp_path / "osism.prom"
+    umask = os.umask(0o022)
+    try:
+        write_output("new", str(path))
+        assert _mode(path) == 0o644
+
+        # The mode somebody gave the file
+        path.chmod(0o640)
+        write_output("newer", str(path))
+        assert _mode(path) == 0o640
+    finally:
+        os.umask(umask)
+
+
+def test_write_output_keeps_the_old_file_when_it_fails(tmp_path, monkeypatch):
+    path = tmp_path / "osism.prom"
+    path.write_text("old\n")
+
+    def fail(source, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        write_output("new", str(path))
+
+    assert path.read_text() == "old\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["osism.prom"]
+
+
+def test_write_output_follows_a_link(tmp_path):
+    (tmp_path / "data").mkdir()
+    target = tmp_path / "data" / "report.csv"
+    link = tmp_path / "report.csv"
+    link.symlink_to(target)
+
+    for text in ("created", "replaced"):
+        write_output(text, str(link))
+
+        assert link.is_symlink()
+        assert target.read_text() == f"{text}\n"
+
+
+def test_write_output_writes_to_what_is_no_file(tmp_path):
+    path = tmp_path / "pipe"
+    os.mkfifo(path)
+    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        write_output("report", str(path))
+        assert os.read(reader, 100) == b"report\n"
+    finally:
+        os.close(reader)
+    assert stat.S_ISFIFO(path.stat().st_mode)

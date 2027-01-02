@@ -271,3 +271,141 @@ def test_infiniband_port_without_ib_device(sys_net):
     document = remote_linux.collect(["ports"], ["infiniband"], sys_net, _runner())
 
     assert document["ports"]["ib0"]["infiniband"] == {}
+
+
+# ---------------------------------------------------------------------------
+# Package sections
+# ---------------------------------------------------------------------------
+
+
+def _apt_runner(calls, simulation):
+    """Return a runner that answers the simulation and records the timeouts."""
+
+    def run(argv, timeout=None):
+        calls.append((argv, timeout))
+        return {"rc": 0, "out": simulation if "-s" in argv else "", "err": ""}
+
+    return run
+
+
+def test_apt_update_section_refreshes_the_index(sys_net):
+    calls = []
+
+    document = remote_linux.collect(
+        ["apt_update"], ["physical"], sys_net, _apt_runner(calls, "")
+    )
+
+    assert calls == [
+        (
+            [
+                "env",
+                "LC_ALL=C",
+                "apt-get",
+                "-o",
+                "APT::Update::Error-Mode=any",
+                "update",
+            ],
+            None,
+        )
+    ]
+    assert document["apt_update"] == {"rc": 0, "out": "", "err": ""}
+
+
+def test_packages_section_looks_up_every_listed_package(sys_net, load_fixture):
+    simulation = load_fixture("linux-packages.json")["apt_upgrade"]["out"]
+    calls = []
+
+    document = remote_linux.collect(
+        ["packages"], ["physical"], sys_net, _apt_runner(calls, simulation)
+    )
+
+    apt_get = ["env", "LC_ALL=C", "apt-get"]
+    apt_cache = ["env", "LC_ALL=C", "apt-cache", "policy"]
+    names = [
+        "containerd.io",
+        "linux-image-6.8.0-163-generic",
+        "linux-libc-dev",
+        "python3-toml",
+    ]
+    # No limit of their own: it would hold against a larger --timeout, too
+    assert calls == [
+        (
+            apt_get
+            + ["-s", "-y", "-V", "-o", "APT::Get::HideAutoRemove=false"]
+            + ["dist-upgrade"],
+            None,
+        ),
+        (apt_cache, None),
+        (apt_cache + names, None),
+    ]
+    assert document["apt_upgrade"]["out"] == simulation
+    assert document["apt_policy"]["rc"] == document["apt_versions"]["rc"] == 0
+    # Only a requested refresh changes the node
+    assert "apt_update" not in document
+
+
+def test_commands_share_the_time_of_the_timeout_option(sys_net, load_fixture):
+    simulation = load_fixture("linux-packages.json")["apt_upgrade"]["out"]
+    calls = []
+    now = [1000.0]
+
+    def slow(argv, timeout=None):
+        now[0] += 200
+        return _apt_runner(calls, simulation)(argv, timeout)
+
+    limited = remote_linux.within(540, slow, clock=lambda: now[0])
+    remote_linux.collect(["apt_update", "packages"], ["physical"], sys_net, limited)
+
+    # The refresh may take all the time, and nothing is left for the last one
+    assert [timeout for _, timeout in calls] == [540, 340, 140, 0]
+
+
+@pytest.mark.parametrize("argv,limited", [([], False), (["--timeout", "540"], True)])
+def test_main_limits_the_commands(sys_net, argv, limited):
+    calls = []
+
+    remote_linux.main(
+        ["--sections", "apt_update", *argv],
+        sys_net=sys_net,
+        runner=_apt_runner(calls, ""),
+        stream=io.StringIO(),
+    )
+
+    ((_, timeout),) = calls
+    if limited:
+        assert 530 < timeout <= 540
+    else:
+        assert timeout is None
+
+
+def test_command_without_time_left_is_a_timeout():
+    runner = remote_linux.within(0)
+
+    assert runner(["sleep", "5"]) == {"rc": 124, "out": "", "err": "timeout"}
+
+
+def test_packages_section_without_changes_skips_the_lookup(sys_net):
+    calls = []
+    summary = "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n"
+
+    document = remote_linux.collect(
+        ["packages"], ["physical"], sys_net, _apt_runner(calls, summary)
+    )
+
+    assert document["apt_versions"] is None
+    assert len(calls) == 2
+
+
+def test_packages_section_reports_a_required_reboot(sys_net, tmp_path, monkeypatch):
+    marker = tmp_path / "reboot-required"
+    monkeypatch.setattr(remote_linux, "REBOOT_REQUIRED", str(marker))
+
+    def reboot_required():
+        document = remote_linux.collect(
+            ["packages"], ["physical"], sys_net, _apt_runner([], "")
+        )
+        return document["reboot_required"]
+
+    assert reboot_required() is False
+    marker.write_text("*** System restart required ***\n")
+    assert reboot_required() is True
