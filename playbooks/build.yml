@@ -118,6 +118,13 @@
           docker run --rm "$revision" openstack-flavor-manager --help > /dev/null
           docker run --rm "$revision" openstack --version > /dev/null
           docker run --rm "$revision" ansible --version > /dev/null
+
+          # netbox.netbox is only installed through the requirements.yml of
+          # netbox-manager. ansible-galaxy exits with 0 for a collection that
+          # is not installed, so check its output.
+          docker run --rm "$revision" ansible-galaxy collection list netbox.netbox \
+              | grep '^netbox\.netbox '
+
           docker run --rm \
               --workdir /openstack-project-manager \
               --env PYTHONPATH=/openstack-project-manager \

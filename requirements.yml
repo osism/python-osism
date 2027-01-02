@@ -1,10 +1,22 @@
 ---
+# The collections come from Git, so that the image build does not depend on
+# galaxy.ansible.com. They are installed with --offline, so the dependencies
+# of a collection have to be listed here as well.
+#
+# netbox.netbox is not listed, netbox-manager brings its own requirements.yml
+# for it. Renovate reads the entries with a custom manager that expects the
+# keys in the order name, type, version, see .github/renovate.json.
 collections:
-  - name: ansible.posix
+  - name: https://github.com/ansible-collections/ansible.posix
+    type: git
     version: 2.2.2
-  - name: ansible.utils
-    version: 6.1.1
-  - name: community.docker
+  - name: https://github.com/ansible-collections/ansible.utils
+    type: git
+    version: v6.1.1
+  - name: https://github.com/ansible-collections/community.docker
+    type: git
     version: 5.4.2
-  - name: netbox.netbox
-    version: 3.24.0
+  # required by community.docker
+  - name: https://github.com/ansible-collections/community.library_inventory_filtering
+    type: git
+    version: 1.1.5

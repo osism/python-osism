@@ -19,8 +19,22 @@
       "packageNameTemplate": "python",
       "datasourceTemplate": "docker",
       "versioningTemplate": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-alpine(?<build>\\d+)\\.(?<revision>\\d+)$"
+    },
+    {
+      "description": "Update the Ansible collections in requirements.yml, which are installed from GitHub. The ansible-galaxy manager passes the whole URL to the github-tags datasource, which finds no tags for it; this manager passes owner/repo.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^requirements\\.yml$/"
+      ],
+      "matchStrings": [
+        "- name: https://github\\.com/(?<depName>[^\\s]+?)(?:\\.git)?\\n\\s+type: git\\n\\s+version: (?<currentValue>\\S+)"
+      ],
+      "datasourceTemplate": "github-tags"
     }
   ],
+  "ansible-galaxy": {
+    "enabled": false
+  },
   "packageRules": [
     {
       "description": "The dockerfile manager detects the same base image, but it cannot list tags through the proxy cache; the custom manager above handles it",
