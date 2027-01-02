@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "e37b705dcb19208765cfe091c011661dec948af7e80d09bb242988a09c44cfc3"
+            "sha256": "52e80c2db5b71c7a5828c2601cf1b9cde45be1cb54d7cc24f7cbf18ec4dc193c"
         },
         "pipfile-spec": 6,
         "requires": {},
@@ -2928,12 +2928,12 @@
         },
         "sqlmodel": {
             "hashes": [
-                "sha256:aafb69f73c84c2d3a918a4684230dbfd4b35ce4e995255011eab3a2a1bfa6334",
-                "sha256:ec095af022d931f795607aeeba9c19178af88a7f2631530929ad074f88a45e03"
+                "sha256:0f6c24dafd2a3e8db7fecd9884f8ddadf55dce0775a20ff17213f65ca81213bf",
+                "sha256:f60b792b803f058151e4e3c83119214c790f6c3845dea299d0d7b58207953d9c"
             ],
             "index": "pypi",
             "markers": "python_version >= '3.11'",
-            "version": "==0.0.58"
+            "version": "==0.0.64"
         },
         "stevedore": {
             "hashes": [
